@@ -4,6 +4,16 @@
  * is not known. Therefore, this script over provisions space on some platforms.
  */
 
+/* Whereas PIC apps do not need to consider their placement in flash, and can
+ * thus be prefixed by a TBF header by simply prepending it, non-PIC apps are
+ * compiled for a specific address. Because apps are prefixed by a TBF header,
+ * we allow the user to reserve some memory at the beginning of the binary
+ * into which the header can be placed by elf2tab. This means that developers
+ * will link a program to the actual FLASH address where a binary is loaded,
+ * and don't need to manually calculate where the .start section would end up.
+ */
+TBF_HEADER_SIZE = 0x00;
+
 /* Memory Spaces Definitions, 448K flash, 64K ram */
 PROG_LENGTH = 0x00070000;
 RAM_LENGTH  = 0x00010000;
@@ -17,11 +27,17 @@ ENTRY(_start)
  * addresses will be changed automatically before the linking step.
  */
 MEMORY {
-    FLASH (rx) : ORIGIN = 0x80000000, LENGTH = PROG_LENGTH
-    SRAM (RWX) : ORIGIN = 0x00000000, LENGTH = RAM_LENGTH
+    FLASH (rx) : ORIGIN = 0x80000000 + TBF_HEADER_SIZE, LENGTH = PROG_LENGTH - TBF_HEADER_SIZE
+    SRAM (RWX) : ORIGIN = 0x00000000                  , LENGTH = RAM_LENGTH
 }
 
 SECTIONS {
+    /* The FLASH memory section is placed at a TBF_HEADER_SIZE offset, to give
+     * elf2tab room to prepend the TBF headers. Communicate this intended
+     * load address to elf2tab through the `tbf_header` symbol.
+     */
+    tbf_header = ORIGIN(FLASH) - TBF_HEADER_SIZE;
+
     /* Section for just the app crt0 header.
      * This must be first so that the app can find it.
      */
