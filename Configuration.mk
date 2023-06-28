@@ -165,9 +165,9 @@ override CPPFLAGS += \
       -Os\
       -fdata-sections -ffunction-sections\
       -fstack-usage\
-      -D_FORTIFY_SOURCE=2\
       -Wall\
       -Wextra
+      #-D_FORTIFY_SOURCE=2\
 override WLFLAGS += \
       -Wl,--warn-common\
       -Wl,--gc-sections\
@@ -289,7 +289,7 @@ override WLFLAGS_rv32imac += $(WLFLAGS_rv32)
 # Set the system libraries we link against for RISC-V. We support C++ apps by
 # default.
 override LINK_LIBS_rv32 += \
-      -lgcc -lstdc++ -lsupc++
+      -lgcc #-lstdc++ -lsupc++
 
 override LINK_LIBS_rv32i    += $(LINK_LIBS_rv32)
 override LINK_LIBS_rv32imc  += $(LINK_LIBS_rv32)
@@ -297,18 +297,24 @@ override LINK_LIBS_rv32imac += $(LINK_LIBS_rv32)
 
 # Use precompiled libaries we provide to link against.
 override LEGACY_LIBS_rv32i += \
-      $(TOCK_USERLAND_BASE_DIR)/newlib/rv32/rv32i/libc.a\
-      $(TOCK_USERLAND_BASE_DIR)/newlib/rv32/rv32i/libm.a
+      /usr/riscv64-unknown-elf/lib/rv32i/ilp32/libc.a\
+      /usr/riscv64-unknown-elf/lib/rv32i/ilp32/libm.a
+      #$(TOCK_USERLAND_BASE_DIR)/newlib/rv32/rv32i/libc.a\
+      #$(TOCK_USERLAND_BASE_DIR)/newlib/rv32/rv32i/libm.a
 
 override LEGACY_LIBS_rv32im += \
-      $(TOCK_USERLAND_BASE_DIR)/newlib/rv32/rv32im/libc.a\
-      $(TOCK_USERLAND_BASE_DIR)/newlib/rv32/rv32im/libm.a
+      /usr/riscv64-unknown-elf/lib/rv32im/ilp32/libc.a\
+      /usr/riscv64-unknown-elf/lib/rv32im/ilp32/libm.a
+      #$(TOCK_USERLAND_BASE_DIR)/newlib/rv32/rv32im/libc.a\
+      #$(TOCK_USERLAND_BASE_DIR)/newlib/rv32/rv32im/libm.a
 
 override LEGACY_LIBS_rv32imc += $(LEGACY_LIBS_rv32im)
 
 override LEGACY_LIBS_rv32imac += \
-      $(TOCK_USERLAND_BASE_DIR)/newlib/rv32/rv32imac/libc.a\
-      $(TOCK_USERLAND_BASE_DIR)/newlib/rv32/rv32imac/libm.a
+      /usr/riscv64-unknown-elf/lib/rv32imac/ilp32/libc.a\
+      /usr/riscv64-unknown-elf/lib/rv32imac/ilp32/libm.a
+      #$(TOCK_USERLAND_BASE_DIR)/newlib/rv32/rv32imac/libc.a\
+      #$(TOCK_USERLAND_BASE_DIR)/newlib/rv32/rv32imac/libm.a
 
 
 ################################################################################

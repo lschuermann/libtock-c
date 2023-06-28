@@ -33,10 +33,11 @@ MEMORY {
 
 SECTIONS {
     /* The FLASH memory section is placed at a TBF_HEADER_SIZE offset, to give
-     * elf2tab room to prepend the TBF headers. Communicate this intended
-     * load address to elf2tab through the `tbf_header` symbol.
+     * elf2tab room to prepend the TBF headers. Communicate this reservation to
+     * elf2tab, such that it fills up the space after the TBF headers (if any)
+     * as part of the protected region trailer:
      */
-    tbf_header = ORIGIN(FLASH) - TBF_HEADER_SIZE;
+    tbf_protected_region_size = TBF_HEADER_SIZE;
 
     /* Section for just the app crt0 header.
      * This must be first so that the app can find it.
