@@ -11,10 +11,10 @@ TOCK_TARGETS := cortex-m0 cortex-m3 cortex-m4 cortex-m7
 CXX_SRCS := $(wildcard *.cc)
 
 # Include the core RadioLib headers
-override CPPFLAGS += -I../RadioLib/src
+override CPPFLAGS += -isystem ../RadioLib/src
 
 # Include the Tock specific headers
-override CPPFLAGS += -I../RadioLib/examples/NonArduino/Tock
+override CPPFLAGS += -isystem ../RadioLib/examples/NonArduino/Tock
 
 # Include the base of libtock-c to fix the libtock/ includes from RadioLib
 override CPPFLAGS += -I$(TOCK_USERLAND_BASE_DIR)/
