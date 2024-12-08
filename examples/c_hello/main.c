@@ -1,23 +1,19 @@
 /* vim: set sw=2 expandtab tw=80: */
 
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
+#include <libtock/tock.h>
 
-#include <libtock/interface/console.h>
-
-char hello[] = "Hello World!\r\n";
-
-static void nop(
-  returncode_t ret __attribute__((unused)),
-  uint32_t     bytes_written __attribute__((unused))) {}
+static void upcall(__attribute__ ((unused)) int arg0,
+                          __attribute__ ((unused)) int arg1,
+                          __attribute__ ((unused)) int arg2,
+                          __attribute__ ((unused)) void* ud) {
+  command(0x99999999, 2, 0, 0);
+}
 
 int main(void) {
-  libtock_console_write((uint8_t*) hello, strlen(hello), nop);
-  // Because we used the async method (as opposed to something synchronous,
-  // such as printf), we must explicitly wait for the asynchronous write to complete.
-  yield();
-  // Now we are done.
-  return 0;
+    subscribe(0x99999999, 0, upcall, NULL);
+    command(0x99999999, 1, 0, 0);
+    for (;;) {
+	yield();
+    }
+    return 0;
 }
