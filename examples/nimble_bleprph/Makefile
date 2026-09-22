@@ -1,0 +1,10 @@
+TOCK_USERLAND_BASE_DIR = ../..
+
+C_SRCS := $(wildcard *.c)
+
+EXTERN_LIBS += $(TOCK_USERLAND_BASE_DIR)/nimble
+
+STACK_SIZE = 8192
+APP_HEAP_SIZE = 16384
+
+include $(TOCK_USERLAND_BASE_DIR)/AppMakefile.mk
