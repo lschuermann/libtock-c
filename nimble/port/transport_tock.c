@@ -1,4 +1,5 @@
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "os/os_mbuf.h"
@@ -8,23 +9,34 @@
 #include "nimble/transport/hci_h4.h"
 
 #include <libtock/tock.h>
+#include <libtock/util/streaming_process_slice.h>
 
 #define HCI_DRIVER_NUM 0x30001
 
-#define CMD_TX 1
-#define CMD_RX 2
+#define CMD_TX    1
+#define CMD_DRAIN 2
 
 #define RO_TX 0
 #define RW_RX 0
 
 #define PACKET_MAX 259
 
+// The kernel keeps no packet queue of its own: anything it cannot append here
+// stays inside the controller. These two buffers are the only place received
+// packets land, so they must be large enough for a burst.
+#define RX_DATA 1024
+
 static struct hci_h4_sm h4sm;
-static uint8_t rx_buf[PACKET_MAX];
+static streaming_process_slice_state_t rx_stream;
+static uint8_t rx_buf_a[STREAMING_PROCESS_SLICE_HEADER_LEN + RX_DATA];
+static uint8_t rx_buf_b[STREAMING_PROCESS_SLICE_HEADER_LEN + RX_DATA];
+static volatile int rx_signalled;
 static uint8_t tx_buf[PACKET_MAX];
 
 static void hci_upcall(int a __attribute__((unused)), int b __attribute__((unused)),
-                       int c __attribute__((unused)), void* d __attribute__((unused))) {}
+                       int c __attribute__((unused)), void* d __attribute__((unused))) {
+  rx_signalled = 1;
+}
 
 static int frame_cb(uint8_t pkt_type, void* data) {
   switch (pkt_type) {
@@ -40,23 +52,57 @@ static int frame_cb(uint8_t pkt_type, void* data) {
 static int tx_packet(uint16_t len) {
   if (len > PACKET_MAX) return BLE_ERR_MEM_CAPACITY;
   syscall_return_t r = command(HCI_DRIVER_NUM, CMD_TX, len, 0);
+  // A command's synthesized response is appended during this syscall, so the
+  // next pump must collect it even if nothing else is queued.
+  rx_signalled = 1;
   return tock_command_return_novalue_to_returncode(r) == RETURNCODE_SUCCESS
          ? 0 : BLE_ERR_MEM_CAPACITY;
 }
 
 void tock_hci_rx_pump(void) {
-  for (;;) {
-    uint32_t len = 0;
-    syscall_return_t r = command(HCI_DRIVER_NUM, CMD_RX, 0, 0);
-    if (tock_command_return_u32_to_returncode(r, &len) != RETURNCODE_SUCCESS) return;
-    if (len == 0) return;
-    hci_h4_sm_rx(&h4sm, rx_buf, (uint16_t)len);
+  uint32_t moved = 0;
+  syscall_return_t r = command(HCI_DRIVER_NUM, CMD_DRAIN, 0, 0);
+  tock_command_return_u32_to_returncode(r, &moved);
+  if (moved == 0 && !rx_signalled) return;
+  rx_signalled = 0;
+
+  uint8_t* cur;
+  uint32_t remaining;
+  bool exceeded;
+  if (streaming_process_slice_get_and_swap(&rx_stream, &cur, &remaining, &exceeded)
+      != RETURNCODE_SUCCESS) {
+    return;
+  }
+
+  // Each packet is length-prefixed, so a packet the kernel had to drop does
+  // not desynchronise the ones after it.
+  while (remaining >= sizeof(uint16_t)) {
+    uint16_t len;
+    memcpy(&len, cur, sizeof(len));
+    cur       += sizeof(len);
+    remaining -= sizeof(len);
+    if (len > remaining) break;
+    hci_h4_sm_rx(&h4sm, cur, len);
+    cur       += len;
+    remaining -= len;
+  }
+
+  if (exceeded) {
+    printf("[hci] RX buffer too small, packets dropped\n");
   }
 }
 
 void ble_transport_ll_init(void) {
   hci_h4_sm_init(&h4sm, &hci_h4_allocs_from_ll, frame_cb);
-  allow_readwrite(HCI_DRIVER_NUM, RW_RX, rx_buf, sizeof(rx_buf));
+
+  returncode_t res = streaming_process_slice_init(
+    &rx_stream, HCI_DRIVER_NUM, RW_RX,
+    rx_buf_a, sizeof(rx_buf_a), rx_buf_b, sizeof(rx_buf_b));
+  if (res != RETURNCODE_SUCCESS) {
+    printf("[hci] failed to init receive stream: %d\n", res);
+    return;
+  }
+
   allow_readonly(HCI_DRIVER_NUM, RO_TX, tx_buf, sizeof(tx_buf));
   subscribe(HCI_DRIVER_NUM, 0, hci_upcall, NULL);
 }
