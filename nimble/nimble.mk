@@ -14,16 +14,8 @@ NIMBLE_INCLUDES := \
 	-I$(NIMBLE_ROOT)/porting/nimble/include \
 	$(NULL)
 
-# Peripheral-only, legacy advertising, no security manager. This matches the
-# feature set the kernel locked in with sdc_support_*() before sdc_enable().
+# NimBLE's security manager needs mbedtls, which this port does not build.
 NIMBLE_DEFINES := \
-	-DMYNEWT_VAL_BLE_ROLE_CENTRAL=0 \
-	-DMYNEWT_VAL_BLE_ROLE_OBSERVER=0 \
-	-DMYNEWT_VAL_BLE_ROLE_PERIPHERAL=1 \
-	-DMYNEWT_VAL_BLE_ROLE_BROADCASTER=1 \
-	-DMYNEWT_VAL_BLE_EXT_ADV=0 \
 	-DMYNEWT_VAL_BLE_SM_LEGACY=0 \
 	-DMYNEWT_VAL_BLE_SM_SC=0 \
-	-DMYNEWT_VAL_BLE_MAX_CONNECTIONS=1 \
-	-DMYNEWT_VAL_MSYS_1_BLOCK_COUNT=10 \
 	$(NULL)
