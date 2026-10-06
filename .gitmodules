@@ -21,3 +21,11 @@
 	#url = https://git.savannah.gnu.org/git/lwip.git
 	url =  https://github.com/lwip-tcpip/lwip.git
 	shallow = true
+[submodule "nimble/mynewt-nimble"]
+	path = nimble/mynewt-nimble
+	url = https://github.com/apache/mynewt-nimble.git
+	shallow = true
+[submodule "nimble/mbedtls"]
+	path = nimble/mbedtls
+	url = https://github.com/Mbed-TLS/mbedtls.git
+	shallow = true

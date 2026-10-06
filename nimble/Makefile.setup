@@ -1,0 +1,12 @@
+TOCK_USERLAND_BASE_DIR ?= ..
+
+$(TOCK_USERLAND_BASE_DIR)/nimble/mynewt-nimble/README.md:
+	git submodule init $(TOCK_USERLAND_BASE_DIR)/nimble/mynewt-nimble
+	git submodule update $(TOCK_USERLAND_BASE_DIR)/nimble/mynewt-nimble
+
+$(TOCK_USERLAND_BASE_DIR)/nimble/mbedtls/README.md:
+	git submodule init $(TOCK_USERLAND_BASE_DIR)/nimble/mbedtls
+	git submodule update $(TOCK_USERLAND_BASE_DIR)/nimble/mbedtls
+
+# Any sentinel files which let us know the submodules are checked out
+all: | $(TOCK_USERLAND_BASE_DIR)/nimble/mynewt-nimble/README.md $(TOCK_USERLAND_BASE_DIR)/nimble/mbedtls/README.md
