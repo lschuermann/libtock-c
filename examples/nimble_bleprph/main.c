@@ -90,6 +90,23 @@ static int gap_event(struct ble_gap_event* event, void* arg __attribute__((unuse
       printf("[app] mtu update; mtu=%d\n", event->mtu.value);
       break;
 
+    case BLE_GAP_EVENT_ENC_CHANGE: {
+      struct ble_gap_conn_desc desc;
+      ble_gap_conn_find(event->enc_change.conn_handle, &desc);
+      printf("[app] encryption change; status=%d encrypted=%d authenticated=%d bonded=%d\n",
+             event->enc_change.status, desc.sec_state.encrypted,
+             desc.sec_state.authenticated, desc.sec_state.bonded);
+      break;
+    }
+
+    case BLE_GAP_EVENT_REPEAT_PAIRING: {
+      // The peer lost its keys; forget ours and pair again.
+      struct ble_gap_conn_desc desc;
+      ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc);
+      ble_store_util_delete_peer(&desc.peer_id_addr);
+      return BLE_GAP_REPEAT_PAIRING_RETRY;
+    }
+
     default:
       break;
   }
@@ -159,6 +176,11 @@ int main(void) {
 
   ble_hs_cfg.sync_cb = on_sync;
   ble_hs_cfg.reset_cb = on_reset;
+  ble_hs_cfg.sm_io_cap = BLE_SM_IO_CAP_NO_IO;
+  ble_hs_cfg.sm_bonding = 1;
+  ble_hs_cfg.sm_sc = 1;
+  ble_hs_cfg.sm_our_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+  ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
 
   ble_svc_gap_init();
   ble_svc_gatt_init();

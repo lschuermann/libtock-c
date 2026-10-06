@@ -22,6 +22,7 @@ $(LIBNAME)_SRCS := \
 	$(wildcard $(NIMBLE_ROOT)/nimble/host/store/config/src/*.c) \
 	$(wildcard $(NIMBLE_ROOT)/nimble/transport/src/*.c) \
 	$(wildcard $(NIMBLE_ROOT)/nimble/transport/common/hci_h4/src/*.c) \
+	$(wildcard $(MBEDTLS_ROOT)/library/*.c) \
 	$(NULL)
 
 override CPPFLAGS_$(LIBNAME) += $(NIMBLE_INCLUDES) $(NIMBLE_DEFINES) -Wno-error
