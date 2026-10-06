@@ -153,7 +153,7 @@ static void on_reset(int reason) {
 }
 
 int main(void) {
-  printf("\n[app] NimBLE host on Tock, controller is the SoftDevice in the kernel\n");
+  printf("\n[app] NimBLE host on Tock, over the kernel's HCI driver\n");
 
   nimble_port_init();
 
