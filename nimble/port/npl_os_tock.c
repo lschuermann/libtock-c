@@ -135,6 +135,9 @@ void tock_npl_pump(uint32_t max_wait_ms) {
   // Wakes on the alarm or on an upcall from the HCI driver, whichever first.
   yield();
   libtock_alarm_command_stop();
+  // Hand over what the upcall delivered before the caller waits again.
+  tock_hci_rx_pump();
+  callouts_expire();
 }
 
 struct ble_npl_event* ble_npl_eventq_get(struct ble_npl_eventq* evq, ble_npl_time_t tmo) {
