@@ -3,13 +3,13 @@
 #include <stdint.h>
 
 #include "nimble/nimble_npl.h"
+#include "nimble/nimble_port.h"
 
 #include <libtock/peripherals/syscalls/alarm_syscalls.h>
 #include <libtock/tock.h>
 
 void tock_hci_rx_pump(void);
 
-static struct ble_npl_eventq dflt_evq;
 static struct ble_npl_callout* callouts;
 // Counts events put on any queue, so that the pump can tell whether it queued
 // work that its caller has yet to run.
@@ -56,9 +56,10 @@ void ble_npl_eventq_init(struct ble_npl_eventq* evq) {
   evq->inited = true;
 }
 
+// The host's queue, which the application runs. Callouts created without a
+// queue post to it, and so does NimBLE's own code that asks for the default.
 struct ble_npl_eventq* ble_npl_eventq_dflt_get(void) {
-  if (!dflt_evq.inited) ble_npl_eventq_init(&dflt_evq);
-  return &dflt_evq;
+  return nimble_port_get_dflt_eventq();
 }
 
 void ble_npl_eventq_put(struct ble_npl_eventq* evq, struct ble_npl_event* ev) {
