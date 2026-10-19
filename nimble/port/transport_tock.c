@@ -37,6 +37,25 @@ static volatile int rx_signalled;
 static bool tx_ready;
 static uint8_t tx_buf[PACKET_MAX];
 
+// Debug counters for applications: ACL packets handed to the controller, and
+// those it reported done in Number Of Completed Packets events. Their
+// difference is what the controller holds, until a disconnection discards
+// the rest without reporting them.
+uint32_t tock_hci_acl_sent;
+uint32_t tock_hci_acl_completed;
+
+static void count_completed(const uint8_t* evt) {
+  // Event code, parameter length, number of handles, then a (handle, count)
+  // pair of little-endian u16s per handle.
+  if (evt[0] != BLE_HCI_EVCODE_NUM_COMP_PKTS) return;
+  uint8_t n = evt[2];
+  if (evt[1] < 1 + 4 * n) return;
+  for (uint8_t i = 0; i < n; i++) {
+    const uint8_t* pair     = &evt[3 + 4 * i];
+    tock_hci_acl_completed += pair[2] | (pair[3] << 8);
+  }
+}
+
 static void rx_upcall(int a __attribute__((unused)), int b __attribute__((unused)),
                       int c __attribute__((unused)), void* d __attribute__((unused))) {
   rx_signalled = 1;
@@ -50,6 +69,7 @@ static void tx_ready_upcall(int a __attribute__((unused)), int b __attribute__((
 static int frame_cb(uint8_t pkt_type, void* data) {
   switch (pkt_type) {
     case HCI_H4_EVT:
+      count_completed(data);
       return ble_transport_to_hs_evt(data);
     case HCI_H4_ACL:
       return ble_transport_to_hs_acl(data);
@@ -143,6 +163,7 @@ int ble_transport_to_ll_acl_impl(struct os_mbuf* om) {
     tx_buf[0] = HCI_H4_ACL;
     os_mbuf_copydata(om, 0, len, &tx_buf[1]);
     rc = tx_packet(len + 1);
+    if (rc == 0) tock_hci_acl_sent++;
   }
   os_mbuf_free_chain(om);
   return rc;

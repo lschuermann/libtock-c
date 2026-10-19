@@ -5,13 +5,25 @@
 // Works, no I/O). It exposes a single HID-over-GATT service with a relative
 // mouse report. Every TICK_MS it reads the button, the gyroscope and the
 // accelerometer. While the button is pressed, it sends the rotation since the
-// last tick as pointer motion. While it is released and the board is still,
-// it refines the gyroscope's zero-rate offset.
+// last tick as pointer motion.
 //
-// The rotation is split along gravity, as measured by the accelerometer:
-// rotation around the vertical moves the pointer left/right, rotation around
-// the horizontal axis across the pointing direction moves it up/down. This
-// keeps the mapping the same however the board is rolled in the hand.
+// While the button is released, the gyroscope's zero-rate offset is measured
+// continuously from short windows of samples: whenever the board rests, and
+// otherwise from the average of the quiet windows of the last few seconds. No motion is
+// sent until the first such window, so moving the board at boot does not skew
+// the offset. While the button is held, the offset is left alone, so the
+// pointer only ever follows the board.
+//
+// The rotation is split along gravity: rotation around the vertical moves the
+// pointer left/right, rotation around the horizontal axis across the pointing
+// direction moves it up/down. This keeps the mapping the same however the
+// board is rolled in the hand. Gravity is tracked by turning it along with the
+// gyroscope. While the button is released and the board is nearly still, the
+// accelerometer corrects it, and through it the offset.
+//
+// Up to a fast swing, the pointer moves in proportion to the rotation, so
+// turning the board back by the same angle returns it to the same spot,
+// however fast either way. Only fast swings get extra reach.
 
 #include <math.h>
 #include <stdio.h>
@@ -32,27 +44,81 @@ void ble_store_config_init(void);
 // Packets the controller can still accept, from NimBLE's host flow control.
 // Not in a public header; read only for the debug output.
 extern uint16_t ble_hs_hci_avail_pkts;
+// ACL packets sent to the controller and reported done by it, counted by the
+// NimBLE port (nimble/port/transport_tock.c).
+extern uint32_t tock_hci_acl_sent;
+extern uint32_t tock_hci_acl_completed;
 
 #define DEVICE_NAME "Tock Air Mouse"
 #define APPEARANCE_MOUSE 0x03C2
 
 // Sampling and report period. 15 ms is a common HID connection interval.
 #define TICK_MS 15
-// Pointer counts per degree of rotation.
-#define COUNTS_PER_DEG 20
-// Rotation below this rate (milli-degrees per second) is treated as noise.
-#define DEADZONE_MDPS 1500
-// Gyroscope samples averaged at boot to estimate its zero-rate offset.
-#define CALIBRATION_SAMPLES 32
-// While released, the board counts as still if every gyroscope axis is
-// within this rate (milli-degrees per second) of the current offset.
-#define STILL_MDPS 3000
-// While still, the offset moves 1/BIAS_TRACKING of the way towards each
-// sample.
-#define BIAS_TRACKING 32
-// Weight of each accelerometer sample in the gravity estimate. Smoothing
-// keeps hand acceleration from tilting the estimate.
-#define GRAVITY_ALPHA 0.1f
+// Longest gap between two ticks that is turned into motion, in ms. Rotation
+// during a longer stall is partly lost rather than sent as a jump.
+#define MAX_DT_MS 50
+
+// The gyroscope offset is estimated from windows of REST_TICKS samples. A
+// window's spread is the largest range of any gyroscope axis (milli-degrees
+// per second); windows in which an accelerometer axis varies by more than
+// REST_ACCEL_MG (milli-g) are not used at all, as the board turned or was
+// shaken. The spread does not depend on the current offset, so even a badly
+// wrong offset is corrected.
+#define REST_TICKS 16
+#define REST_ACCEL_MG 50
+// A window with at most this spread is a rest and is used at once.
+#define REST_GYRO_MDPS 2000
+// Without a rest for HISTORY_WINDOWS windows (e.g. while held in the hand
+// during a talk), the average of those with a spread of at most
+// QUIET_GYRO_MDPS is used instead, if there are at least QUIET_MIN_WINDOWS.
+#define HISTORY_WINDOWS 8
+#define QUIET_GYRO_MDPS 10000
+#define QUIET_MIN_WINDOWS 4
+// After the first window used, a rest moves the offset 1/REST_BLEND of the way
+// towards its mean. A hand is never still: over a few seconds it may turn by
+// a few degrees, one way or another. But it cannot keep turning the same way,
+// and the offset only changes slowly (with temperature), so averages of quiet
+// windows are blended over about a minute for the hand's motion to cancel
+// out. Until there are QUIET_BLEND of them, the offset is simply their running
+// average, so it settles within a few seconds of boot; after that, each moves
+// it 1/QUIET_BLEND of the way.
+//
+// Until then, the first BOOT_WINDOWS windows are averaged into the offset
+// however much the board moves, so the pointer works from the start, if
+// imprecisely. The first average of quiet windows replaces that guess.
+#define REST_BLEND 2
+#define QUIET_BLEND 32
+#define BOOT_WINDOWS 5
+// A window that moves the offset by more than this (mdps) on any axis is
+// reported.
+#define REST_REPORT_MDPS 300
+
+// Pointer counts per degree of rotation. Rotation above BOOST_DPS (degrees per
+// second) gets another BOOST_GAIN counts per degree on top.
+#define GAIN 20.0f
+#define BOOST_DPS 100.0f
+#define BOOST_GAIN 20.0f
+// Rotation slower than this (degrees per second) is left out, as what
+// remains of the gyroscope's offset error. It also drops a slow movement's
+// share of the motion, so it is kept small.
+#define DEADZONE_DPS 0.5f
+// Up/down rotation relative to left/right. Wrists flex up and down faster and
+// more jerkily than they turn sideways, and screens are wider than tall.
+#define Y_SCALE 0.8f
+
+// While the button is released, the accelerometer corrects the gravity
+// estimate, and through it the gyroscope offset around the horizontal axes,
+// i.e. the axis that moves the pointer up and down. TILT_KP (1/s) turns the estimate towards the
+// accelerometer, TILT_KI (1/s^2) moves the offset by the remaining error.
+// The accelerometer is only trusted while the board turns slower than
+// TILT_TRUST_DPS and measures within TILT_TRUST_MG of 1 g, as otherwise the
+// hand's acceleration (and the IMU swinging around the wrist) dominates.
+#define TILT_KP 1.0f
+#define TILT_KI 0.25f
+#define TILT_TRUST_DPS 5.0f
+#define TILT_TRUST_MG 30
+// Milli-degrees to radians.
+#define MDEG_TO_RAD (3.14159265f / 180000.0f)
 
 // The board axis that points at the screen: the one the USB connector points
 // along, away from the user.
@@ -99,10 +165,30 @@ static uint16_t input_report_handle;
 static uint16_t conn_handle = BLE_HS_CONN_HANDLE_NONE;
 static bool notify_enabled;
 
-static int gyro_bias[3];
-// Smoothed accelerometer reading in milli-g. At rest it points up.
+// The gyroscope's zero-rate offset, in mdps.
+static float gyro_bias[3];
+// Set by the first window used. Until then gyro_bias is unknown.
+static bool calibrated;
+// Windows averaged into the guessed offset at boot.
+static int boot_used;
+// Averages of quiet windows the offset is based on, up to QUIET_BLEND; a rest
+// counts for QUIET_BLEND. While 0, the offset is at most a guess, which the
+// first average replaces.
+static int quiet_used;
+// The current window: samples so far, the gyroscope sum, and the range of
+// each gyroscope and accelerometer axis.
+static int rest_n;
+static int rest_sum[3], rest_gmin[3], rest_gmax[3], rest_amin[3], rest_amax[3];
+// Windows since the last one used, and the number and sum of the means of
+// the quiet ones among them.
+static int history_n;
+static int quiet_n;
+static int quiet_sum[3];
+// The direction of gravity in board coordinates, as a unit vector (zero until
+// the first sample). Like the accelerometer at rest, it points up.
 static float gravity[3];
-static int acc_x, acc_y;
+// Fractions of a pointer count not yet sent.
+static float acc_x, acc_y;
 static bool was_pressed;
 static struct ble_npl_callout tick_callout;
 
@@ -117,6 +203,21 @@ static uint32_t last_tick;
 
 // Anything that blocks the tick for longer than this is reported at once.
 #define SLOW_MS 50
+
+// Debug: the link's health, printed once per second while connected. A link
+// that holds packets in the controller without completing any for STALL_MS
+// is reported at once, and again when it recovers.
+#define STALL_MS 100
+// Start of the current one-second window, and the completed count then.
+static uint32_t link_since, link_since_completed;
+// Packets that earlier connections left uncompleted (see tock_hci_acl_sent).
+static uint32_t link_lost;
+// The completed count when it last changed (or when nothing was held), and
+// when that was.
+static uint32_t link_completed, link_progress_at;
+static bool link_stalled;
+// The controller's channel map, channel 0 in bit 0 of the first byte.
+static uint8_t link_chan_map[5];
 
 static void advertise(void);
 
@@ -206,18 +307,6 @@ static const struct ble_gatt_svc_def services[] = {
   { 0 },
 };
 
-// Converts a rotation rate into pointer counts for one tick, keeping the
-// fraction in `acc` (in millionths of a count) for the next one.
-static int to_counts(int mdps, int* acc) {
-  if (abs(mdps) < DEADZONE_MDPS) mdps = 0;
-  *acc += mdps * TICK_MS * COUNTS_PER_DEG;
-  int counts = *acc / 1000000;
-  if (counts > 127) counts = 127;
-  if (counts < -127) counts = -127;
-  *acc -= counts * 1000000;
-  return counts;
-}
-
 static float dot(const float a[3], const float b[3]) {
   return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 }
@@ -237,26 +326,166 @@ static void cross(const float a[3], const float b[3], float out[3]) {
   out[2] = a[0] * b[1] - a[1] * b[0];
 }
 
-// Splits the rotation rate `g` into the rates at which `forward` turns
-// left/right (yaw) and up/down (pitch). Rotation around `forward` itself
-// (roll) turns it neither way. Returns false if gravity is unknown or the
-// board points straight up or down.
-static bool yaw_pitch(const int g[3], float* yaw, float* pitch) {
-  float up[3] = {gravity[0], gravity[1], gravity[2]};
-  if (!normalize(up)) return false;
-  // Horizontal, at a right angle to the pointing direction: rotation around
-  // it tilts `forward` up or down.
-  float across[3];
-  cross(up, forward, across);
+// Moves the gyroscope offset 1/`blend` of the way towards `mean`, the mean of
+// quiet windows, or sets it if there is none yet.
+static void use_window(const int mean[3], int blend, const char* what) {
+  if (!calibrated) {
+    for (int i = 0; i < 3; i++) gyro_bias[i] = mean[i];
+    calibrated = true;
+    printf("[mouse] gyroscope calibrated from %s: offset x=%d y=%d z=%d mdps\n", what,
+           (int)gyro_bias[0], (int)gyro_bias[1], (int)gyro_bias[2]);
+    return;
+  }
+  bool large = false;
+  for (int i = 0; i < 3; i++) {
+    float shift   = (mean[i] - gyro_bias[i]) / blend;
+    gyro_bias[i] += shift;
+    if (fabsf(shift) > REST_REPORT_MDPS) large = true;
+  }
+  if (large) {
+    printf("[mouse] gyroscope offset moved by %s: x=%d y=%d z=%d mdps\n", what,
+           (int)gyro_bias[0], (int)gyro_bias[1], (int)gyro_bias[2]);
+  }
+}
+
+// Starts the rest windows and the history over.
+static void rest_reset(void) {
+  rest_n       = 0;
+  history_n    = 0;
+  quiet_n      = 0;
+  for (int i = 0; i < 3; i++) quiet_sum[i] = 0;
+}
+
+// Adds the raw gyroscope sample `g` and accelerometer sample `a` to the
+// current window. A full window that rested refines the gyroscope offset at
+// once; otherwise the average of the quiet windows of the recent history
+// does, once HISTORY_WINDOWS have passed without a rest.
+static void rest_update(const int g[3], const int a[3]) {
+  if (rest_n == 0) {
+    for (int i = 0; i < 3; i++) {
+      rest_sum[i]  = 0;
+      rest_gmin[i] = rest_gmax[i] = g[i];
+      rest_amin[i] = rest_amax[i] = a[i];
+    }
+  }
+  for (int i = 0; i < 3; i++) {
+    rest_sum[i] += g[i];
+    if (g[i] < rest_gmin[i]) rest_gmin[i] = g[i];
+    if (g[i] > rest_gmax[i]) rest_gmax[i] = g[i];
+    if (a[i] < rest_amin[i]) rest_amin[i] = a[i];
+    if (a[i] > rest_amax[i]) rest_amax[i] = a[i];
+  }
+  if (++rest_n < REST_TICKS) return;
+  rest_n = 0;
+
+  int spread = 0, accel_spread = 0, mean[3];
+  for (int i = 0; i < 3; i++) {
+    if (rest_gmax[i] - rest_gmin[i] > spread) spread = rest_gmax[i] - rest_gmin[i];
+    if (rest_amax[i] - rest_amin[i] > accel_spread) accel_spread = rest_amax[i] - rest_amin[i];
+    mean[i] = rest_sum[i] / REST_TICKS;
+  }
+  if (accel_spread <= REST_ACCEL_MG && spread <= REST_GYRO_MDPS) {
+    use_window(mean, REST_BLEND, "a rest");
+    quiet_used = QUIET_BLEND;
+    boot_used  = BOOT_WINDOWS;
+    rest_reset();
+    return;
+  }
+  if (quiet_used == 0 && boot_used < BOOT_WINDOWS) {
+    boot_used++;
+    use_window(mean, boot_used, "motion at boot (a guess)");
+  }
+  if (accel_spread <= REST_ACCEL_MG && spread <= QUIET_GYRO_MDPS) {
+    quiet_n++;
+    for (int i = 0; i < 3; i++) quiet_sum[i] += mean[i];
+  }
+  if (++history_n < HISTORY_WINDOWS) return;
+  if (quiet_n >= QUIET_MIN_WINDOWS) {
+    for (int i = 0; i < 3; i++) mean[i] = quiet_sum[i] / quiet_n;
+    if (quiet_used < QUIET_BLEND) quiet_used++;
+    use_window(mean, quiet_used, "recent quiet motion");
+  }
+  rest_reset();
+}
+
+// Turns the gravity estimate against the offset-corrected rotation rate `g`
+// (mdps) over `dt` seconds, as the board turns under it. Unless `locked`,
+// where the estimate and the accelerometer reading `a` (mg) disagree, the
+// rotation is corrected to turn the estimate towards `a`, and the gyroscope
+// offset is corrected by the integral of that disagreement.
+static void track_gravity(const int g[3], const int a[3], float dt, bool locked) {
+  float down[3] = {a[0], a[1], a[2]};
+  float a_len   = sqrtf(dot(down, down));
+  if (!normalize(down)) return;
+  if (dot(gravity, gravity) < 0.5f) {
+    for (int i = 0; i < 3; i++) gravity[i] = down[i];
+    return;
+  }
+
+  // Rotation rate in rad/s.
+  float w[3] = {g[0] * MDEG_TO_RAD, g[1] * MDEG_TO_RAD, g[2] * MDEG_TO_RAD};
+  if (!locked && sqrtf(dot(w, w)) < TILT_TRUST_DPS * 1000 * MDEG_TO_RAD && fabsf(a_len - 1000) < TILT_TRUST_MG) {
+    // The rotation (axis times the sine of the angle) that turns the estimate
+    // onto `a`. A turn of the board by w moves the estimate by gravity x w,
+    // so adding `err` to w moves it towards `a`.
+    float err[3];
+    cross(down, gravity, err);
+    for (int i = 0; i < 3; i++) {
+      w[i] += TILT_KP * err[i];
+      if (calibrated) gyro_bias[i] -= TILT_KI * err[i] * dt / MDEG_TO_RAD;
+    }
+  }
+
+  float turn[3] = {w[0] * dt, w[1] * dt, w[2] * dt};
+  float moved[3];
+  cross(gravity, turn, moved);
+  for (int i = 0; i < 3; i++) gravity[i] += moved[i];
+  normalize(gravity);
+}
+
+// Finds the pointer's axes in board coordinates: `across`, horizontal and at
+// a right angle to `forward`, and `turn`, the vertical tilted along with
+// `forward`. Rotation around `turn` turns `forward` left or right (yaw),
+// rotation around `across` up or down (pitch); rotation around `forward`
+// itself (roll) does neither. Returns false if gravity is unknown or the board
+// points straight up or down.
+static bool pointer_axes(float across[3], float turn[3]) {
+  cross(gravity, forward, across);
   if (!normalize(across)) return false;
-  // At a right angle to both, i.e. the vertical tilted along with `forward`:
-  // rotation around it turns `forward` left or right.
-  float turn[3];
   cross(forward, across, turn);
-  float w[3] = {g[0], g[1], g[2]};
-  *yaw   = dot(w, turn);
-  *pitch = dot(w, across);
   return true;
+}
+
+// Adds the yaw and pitch rates (mdps) over `dt` seconds to the pointer
+// motion. The boost applies to the combined speed, so the direction is kept.
+static void add_rotation(float yaw, float pitch, float dt) {
+  pitch      *= Y_SCALE;
+  float speed = sqrtf(yaw * yaw + pitch * pitch) / 1000;
+  if (speed <= DEADZONE_DPS) return;
+  // Subtracting the dead zone and the boost threshold, rather than switching
+  // the gain at them, avoids a jump when the speed crosses them.
+  float counts = GAIN * (speed - DEADZONE_DPS);
+  if (speed > BOOST_DPS) counts += BOOST_GAIN * (speed - BOOST_DPS);
+  // Counts per mdps of the (yaw, pitch) vector. Turning `forward` towards
+  // `across` (positive yaw) moves the pointer left.
+  float scale = counts * dt / (speed * 1000);
+  acc_x -= yaw * scale;
+  acc_y += pitch * scale;
+}
+
+// Takes the whole pointer counts from the accumulated motion, keeping the
+// fractions for the next tick.
+static void take_counts(int* dx, int* dy) {
+  *dx    = (int)acc_x;
+  *dy    = (int)acc_y;
+  acc_x -= *dx;
+  acc_y -= *dy;
+  // Motion beyond one report's range is dropped, so it cannot pile up and
+  // keep the pointer moving after the board stops.
+  if (*dx > 127) *dx = 127;
+  if (*dx < -127) *dx = -127;
+  if (*dy > 127) *dy = 127;
+  if (*dy < -127) *dy = -127;
 }
 
 // Returns the milliseconds since `t0`, and reports them if `what` was slow.
@@ -266,26 +495,97 @@ static uint32_t took(const char* what, uint32_t t0) {
   return ms;
 }
 
+static uint32_t link_held(void) {
+  return tock_hci_acl_sent - tock_hci_acl_completed - link_lost;
+}
+
+static void link_start(void) {
+  link_lost            = tock_hci_acl_sent - tock_hci_acl_completed;
+  link_since           = link_progress_at = ble_npl_time_get();
+  link_since_completed = link_completed = tock_hci_acl_completed;
+  link_stalled         = false;
+  memset(link_chan_map, 0, sizeof(link_chan_map));
+}
+
+static int count_channels(const uint8_t map[5]) {
+  int n = 0;
+  for (int i = 0; i < 37; i++) n += (map[i / 8] >> (i % 8)) & 1;
+  return n;
+}
+
+// Prints the controller's RSSI and channel map. A change of the channel map is
+// printed on its own line, as the central changes it without telling the
+// host.
+static void link_print(const char* what) {
+  int8_t rssi = 0;
+  int rc_rssi = ble_gap_conn_rssi(conn_handle, &rssi);
+  uint8_t map[5];
+  int rc_map = ble_hs_hci_read_chan_map(conn_handle, map);
+  if (rc_map == 0 && memcmp(map, link_chan_map, sizeof(map)) != 0) {
+    printf("[link] channel map %02x%02x%02x%02x%02x (%d channels), was %02x%02x%02x%02x%02x\n",
+           map[4], map[3], map[2], map[1], map[0], count_channels(map), link_chan_map[4],
+           link_chan_map[3], link_chan_map[2], link_chan_map[1], link_chan_map[0]);
+    memcpy(link_chan_map, map, sizeof(map));
+  }
+  printf("[link] %s: rssi %d dBm%s, %d channels%s, %lu packets in the controller, "
+         "NimBLE sees %u free\n",
+         what, rssi, rc_rssi == 0 ? "" : " (read failed)", count_channels(link_chan_map),
+         rc_map == 0 ? "" : " (read failed)", (unsigned long)link_held(), ble_hs_hci_avail_pkts);
+}
+
+// Detects stalls and prints the once-per-second report. Runs every tick while
+// connected.
+static void link_check(void) {
+  if (conn_handle == BLE_HS_CONN_HANDLE_NONE) return;
+  uint32_t now = ble_npl_time_get();
+  if (tock_hci_acl_completed != link_completed || link_held() == 0) {
+    if (link_stalled) {
+      printf("[link] packets complete again after %lu ms\n",
+             (unsigned long)(now - link_progress_at));
+      link_stalled = false;
+    }
+    link_completed   = tock_hci_acl_completed;
+    link_progress_at = now;
+  } else if (!link_stalled && now - link_progress_at >= STALL_MS) {
+    link_stalled = true;
+    printf("[link] no packet completed for %lu ms\n", (unsigned long)(now - link_progress_at));
+    link_print("stalled");
+  }
+  if (now - link_since >= 1000) {
+    printf("[link] %lu ms: %lu packets completed\n", (unsigned long)(now - link_since),
+           (unsigned long)(tock_hci_acl_completed - link_since_completed));
+    link_print("now");
+    link_since           = now;
+    link_since_completed = tock_hci_acl_completed;
+  }
+}
+
 static void tick(struct ble_npl_event* ev __attribute__((unused))) {
   ble_npl_callout_reset(&tick_callout, ble_npl_time_ms_to_ticks32(TICK_MS));
+  link_check();
 
-  uint32_t now = ble_npl_time_get();
-  if (last_tick != 0 && now - last_tick > TICK_MS + SLOW_MS) {
-    printf("[mouse] slow: %lu ms since the last tick\n", (unsigned long)(now - last_tick));
+  uint32_t now   = ble_npl_time_get();
+  uint32_t dt_ms = last_tick == 0 ? TICK_MS : now - last_tick;
+  if (dt_ms > TICK_MS + SLOW_MS) {
+    printf("[mouse] slow: %lu ms since the last tick\n", (unsigned long)dt_ms);
   }
   last_tick = now;
+  if (dt_ms > MAX_DT_MS) dt_ms = MAX_DT_MS;
+  float dt = dt_ms / 1000.0f;
 
   int pressed = 0;
   libtock_button_read(0, &pressed);
   if (pressed != was_pressed) {
     was_pressed = pressed;
+    rest_reset();
     acc_x       = acc_y = 0;
-    printf("[mouse] BOOT button %s%s\n", pressed ? "pressed" : "released",
+    printf("[mouse] BOOT button %s%s%s\n", pressed ? "pressed" : "released",
+           pressed && !calibrated ? " (gyroscope not calibrated, waiting for the board to rest)" : "",
            pressed && !notify_enabled ? " (no host subscribed, not sending)" : "");
     if (pressed) {
-      printf("[mouse] gyro offset x=%d y=%d z=%d mdps, gravity x=%d y=%d z=%d mg\n",
-             gyro_bias[0], gyro_bias[1], gyro_bias[2],
-             (int)gravity[0], (int)gravity[1], (int)gravity[2]);
+      printf("[mouse] gyro offset x=%d y=%d z=%d mdps, up x=%d y=%d z=%d (1/1000)\n",
+             (int)gyro_bias[0], (int)gyro_bias[1], (int)gyro_bias[2],
+             (int)(gravity[0] * 1000), (int)(gravity[1] * 1000), (int)(gravity[2] * 1000));
       stat_since = ble_npl_time_get();
     }
   }
@@ -312,24 +612,26 @@ static void tick(struct ble_npl_event* ev __attribute__((unused))) {
     return;
   }
   if (g[0] == last_raw[0] && g[1] == last_raw[1] && g[2] == last_raw[2]) stat_repeats++;
+  if (!pressed) rest_update(g, a);
   for (int i = 0; i < 3; i++) {
     last_raw[i] = g[i];
-    gravity[i] += GRAVITY_ALPHA * (a[i] - gravity[i]);
-    g[i]       -= gyro_bias[i];
+    g[i]       -= (int)gyro_bias[i];
   }
+  track_gravity(g, a, dt, pressed);
 
-  if (!pressed) {
-    if (abs(g[0]) < STILL_MDPS && abs(g[1]) < STILL_MDPS && abs(g[2]) < STILL_MDPS) {
-      for (int i = 0; i < 3; i++) gyro_bias[i] += g[i] / BIAS_TRACKING;
-    }
+  if (!pressed || !calibrated) {
     stat_repeats = 0;
     return;
   }
 
-  float yaw = 0, pitch = 0;
-  if (!yaw_pitch(g, &yaw, &pitch)) return;
-  int dx = to_counts(-(int)yaw, &acc_x);
-  int dy = to_counts((int)pitch, &acc_y);
+  float across[3], turn[3];
+  if (!pointer_axes(across, turn)) return;
+  float w[3]  = {g[0], g[1], g[2]};
+  float yaw   = dot(w, turn);
+  float pitch = dot(w, across);
+  add_rotation(yaw, pitch, dt);
+  int dx, dy;
+  take_counts(&dx, &dy);
 
   if (notify_enabled && (dx != 0 || dy != 0)) {
     uint8_t report[3] = {0, (uint8_t)(int8_t)dx, (uint8_t)(int8_t)dy};
@@ -386,6 +688,7 @@ static int gap_event(struct ble_gap_event* event, void* arg __attribute__((unuse
       }
       conn_handle = event->connect.conn_handle;
       print_conn("connected", conn_handle);
+      link_start();
       // Ask the host to pair (or to re-encrypt if it is already bonded), so
       // the encrypted HID attributes are readable without a failed access
       // first.
@@ -515,28 +818,6 @@ static void on_reset(int reason) {
   printf("[mouse] host reset; reason=%d\n", reason);
 }
 
-static void calibrate_gyro(void) {
-  printf("[mouse] calibrating the gyroscope, keep the board still\n");
-  int sum[3] = {0};
-  for (int n = 0; n < CALIBRATION_SAMPLES; n++) {
-    int g[3];
-    returncode_t rc = libtocksync_ninedof_read_gyroscope(&g[0], &g[1], &g[2]);
-    if (rc != RETURNCODE_SUCCESS) {
-      printf("[mouse] gyroscope read failed: %d, using no offset\n", rc);
-      return;
-    }
-    for (int i = 0; i < 3; i++) sum[i] += g[i];
-  }
-  for (int i = 0; i < 3; i++) gyro_bias[i] = sum[i] / CALIBRATION_SAMPLES;
-  int a[3];
-  if (libtocksync_ninedof_read_accelerometer(&a[0], &a[1], &a[2]) == RETURNCODE_SUCCESS) {
-    for (int i = 0; i < 3; i++) gravity[i] = a[i];
-  }
-  printf("[mouse] gyroscope offset x=%d y=%d z=%d mdps, gravity x=%d y=%d z=%d mg\n",
-         gyro_bias[0], gyro_bias[1], gyro_bias[2],
-         (int)gravity[0], (int)gravity[1], (int)gravity[2]);
-}
-
 int main(void) {
   printf("\n[mouse] BLE HID air mouse: hold BOOT and move the board\n");
 
@@ -548,7 +829,7 @@ int main(void) {
     printf("[mouse] no button driver\n");
     return 1;
   }
-  calibrate_gyro();
+  printf("[mouse] calibrating the gyroscope while the board rests\n");
 
   nimble_port_init();
 
