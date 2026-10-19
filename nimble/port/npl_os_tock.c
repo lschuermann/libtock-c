@@ -11,6 +11,9 @@ void tock_hci_rx_pump(void);
 
 static struct ble_npl_eventq dflt_evq;
 static struct ble_npl_callout* callouts;
+// Counts events put on any queue, so that the pump can tell whether it queued
+// work that its caller has yet to run.
+static uint32_t events_put;
 
 static uint32_t alarm_freq;
 static uint32_t last_ticks;
@@ -60,6 +63,7 @@ struct ble_npl_eventq* ble_npl_eventq_dflt_get(void) {
 
 void ble_npl_eventq_put(struct ble_npl_eventq* evq, struct ble_npl_event* ev) {
   if (ev->ev_queued) return;
+  events_put++;
   ev->ev_queued = true;
   ev->ev_next   = NULL;
   if (evq->tail) {
@@ -119,10 +123,14 @@ static uint32_t next_deadline_in(uint32_t cap) {
 }
 
 void tock_npl_pump(uint32_t max_wait_ms) {
+  uint32_t put_before = events_put;
   tock_hci_rx_pump();
   callouts_expire();
 
   if (max_wait_ms == 0) return;
+  // An expired callout or a received packet may have queued an event. Sleeping
+  // now would delay it until the next upcall or the end of the wait.
+  if (events_put != put_before) return;
 
   uint32_t wait = next_deadline_in(max_wait_ms);
   if (wait == 0) return;
