@@ -11,10 +11,13 @@
 #include <libtock/tock.h>
 #include <libtock/util/streaming_process_slice.h>
 
-#define HCI_DRIVER_NUM 0x30001
+#define HCI_DRIVER_NUM 0x30009
 
-#define CMD_TX    1
-#define CMD_DRAIN 2
+#define CMD_TX        1
+#define CMD_RX_RESUME 2
+
+#define UPCALL_RX       0
+#define UPCALL_TX_READY 1
 
 #define RO_TX 0
 #define RW_RX 0
@@ -31,11 +34,17 @@ static streaming_process_slice_state_t rx_stream;
 static uint8_t rx_buf_a[STREAMING_PROCESS_SLICE_HEADER_LEN + RX_DATA];
 static uint8_t rx_buf_b[STREAMING_PROCESS_SLICE_HEADER_LEN + RX_DATA];
 static volatile int rx_signalled;
+static bool tx_ready;
 static uint8_t tx_buf[PACKET_MAX];
 
-static void hci_upcall(int a __attribute__((unused)), int b __attribute__((unused)),
-                       int c __attribute__((unused)), void* d __attribute__((unused))) {
+static void rx_upcall(int a __attribute__((unused)), int b __attribute__((unused)),
+                      int c __attribute__((unused)), void* d __attribute__((unused))) {
   rx_signalled = 1;
+}
+
+static void tx_ready_upcall(int a __attribute__((unused)), int b __attribute__((unused)),
+                            int c __attribute__((unused)), void* d __attribute__((unused))) {
+  tx_ready = true;
 }
 
 static int frame_cb(uint8_t pkt_type, void* data) {
@@ -51,19 +60,21 @@ static int frame_cb(uint8_t pkt_type, void* data) {
 
 static int tx_packet(uint16_t len) {
   if (len > PACKET_MAX) return BLE_ERR_MEM_CAPACITY;
-  syscall_return_t r = command(HCI_DRIVER_NUM, CMD_TX, len, 0);
-  // A command's synthesized response is appended during this syscall, so the
-  // next pump must collect it even if nothing else is queued.
-  rx_signalled = 1;
-  return tock_command_return_novalue_to_returncode(r) == RETURNCODE_SUCCESS
-         ? 0 : BLE_ERR_MEM_CAPACITY;
+  // The kernel accepts one packet at a time. It answers BUSY while the
+  // previous packet is in flight or the controller starts, and schedules the
+  // TX-ready upcall when it can accept the next one.
+  for (;;) {
+    tx_ready = false;
+    returncode_t rc = tock_command_return_novalue_to_returncode(
+      command(HCI_DRIVER_NUM, CMD_TX, len, 0));
+    if (rc == RETURNCODE_SUCCESS) return 0;
+    if (rc != RETURNCODE_EBUSY) return BLE_ERR_MEM_CAPACITY;
+    yield_for(&tx_ready);
+  }
 }
 
 void tock_hci_rx_pump(void) {
-  uint32_t moved = 0;
-  syscall_return_t r = command(HCI_DRIVER_NUM, CMD_DRAIN, 0, 0);
-  tock_command_return_u32_to_returncode(r, &moved);
-  if (moved == 0 && !rx_signalled) return;
+  if (!rx_signalled) return;
   rx_signalled = 0;
 
   uint8_t* cur;
@@ -90,6 +101,11 @@ void tock_hci_rx_pump(void) {
   if (exceeded) {
     printf("[hci] RX buffer too small, packets dropped\n");
   }
+
+  // The kernel stops reception when the buffer runs out of room. It resumes
+  // reception into the empty buffer that the swap installed.
+  syscall_return_t r = command(HCI_DRIVER_NUM, CMD_RX_RESUME, 0, 0);
+  (void)r;
 }
 
 void ble_transport_ll_init(void) {
@@ -104,7 +120,8 @@ void ble_transport_ll_init(void) {
   }
 
   allow_readonly(HCI_DRIVER_NUM, RO_TX, tx_buf, sizeof(tx_buf));
-  subscribe(HCI_DRIVER_NUM, 0, hci_upcall, NULL);
+  subscribe(HCI_DRIVER_NUM, UPCALL_RX, rx_upcall, NULL);
+  subscribe(HCI_DRIVER_NUM, UPCALL_TX_READY, tx_ready_upcall, NULL);
 }
 
 int ble_transport_to_ll_cmd_impl(void* buf) {
