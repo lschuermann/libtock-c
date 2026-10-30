@@ -5,7 +5,8 @@
 #include <u8g2-tock.h>
 #include <u8g2.h>
 
-#include <libtock-sync/services/alarm.h>
+#include <libtock/interface/button.h>
+#include <libtock/services/alarm.h>
 #include <libtock/tock.h>
 
 // The kernel's `capsules_extra::max17043` driver. It has no standardized
@@ -22,6 +23,20 @@
 #define CONFIG_SLEEP(config) (((config) >> 7) & 0x1)
 #define CONFIG_ALRT(config)  (((config) >> 5) & 0x1)
 #define CONFIG_ATHD(config)  ((config) & 0x1F)
+
+// The kernel's focus manager control driver: the left button returns the
+// screen to the menu, and the readings are redrawn as soon as the screen is
+// given back to this app.
+#define FOCUS_CONTROL_DRIVER_NUM 0xC0001
+#define FOCUS_CONTROL_UNFOCUS    7
+#define FOCUS_EVENT_FOCUSED      1
+#define BUTTON_LEFT              0
+
+// Period of the readings, in ms.
+#define REFRESH_MS 2000
+
+// Read and draw on the next pass of the main loop.
+static bool refresh = true;
 
 typedef struct {
   returncode_t ret;
@@ -108,8 +123,28 @@ static void draw(u8g2_t* u8g2, gauge_reading_t* r) {
   u8g2_SendBuffer(u8g2);
 }
 
+static void refresh_tick(__attribute__ ((unused)) uint32_t now,
+                         __attribute__ ((unused)) uint32_t scheduled,
+                         __attribute__ ((unused)) void*    opaque) {
+  refresh = true;
+}
+
+static void focus_event(int                          event,
+                        __attribute__ ((unused)) int unused1,
+                        __attribute__ ((unused)) int unused2,
+                        __attribute__ ((unused)) void* opaque) {
+  if (event == FOCUS_EVENT_FOCUSED) refresh = true;
+}
+
+static void button_callback(returncode_t ret, int button, bool pressed) {
+  if (ret == RETURNCODE_SUCCESS && button == BUTTON_LEFT && pressed) {
+    command(FOCUS_CONTROL_DRIVER_NUM, FOCUS_CONTROL_UNFOCUS, 0, 0);
+  }
+}
+
 int main(void) {
   u8g2_t u8g2;
+  libtock_alarm_t refresh_alarm;
 
   if (u8g2_tock_init(&u8g2) != 0) {
     printf("max17043_battery: no screen\n");
@@ -125,7 +160,19 @@ int main(void) {
     return -1;
   }
 
+  if (driver_exists(FOCUS_CONTROL_DRIVER_NUM)) {
+    subscribe(FOCUS_CONTROL_DRIVER_NUM, 0, focus_event, NULL);
+    if (libtock_button_exists()) libtock_button_notify_on_press(BUTTON_LEFT, button_callback);
+  }
+  libtock_alarm_repeating_every_ms(REFRESH_MS, refresh_tick, NULL, &refresh_alarm);
+
   while (1) {
+    if (!refresh) {
+      yield();
+      continue;
+    }
+    refresh = false;
+
     gauge_reading_t r = read_gauge();
     if (r.ret == RETURNCODE_SUCCESS) {
       printf("max17043: %lu uV, SOC %lu/256 %%, version 0x%04lx, config 0x%04lx\n",
@@ -135,6 +182,5 @@ int main(void) {
       printf("max17043: read failed: %s\n", tock_strrcode(r.ret));
     }
     draw(&u8g2, &r);
-    libtocksync_alarm_delay_ms(2000);
   }
 }
