@@ -97,6 +97,8 @@ extern uint32_t tock_hci_acl_completed;
 // process gained (1) or lost (2) the focus, i.e., the screen.
 #define FOCUS_CONTROL_DRIVER_NUM 0xC0001
 #define FOCUS_EVENT_FOCUSED      1
+// Command of the focus manager control driver to show the menu's status bar.
+#define FOCUS_CONTROL_SET_BAR    3
 
 // The screen is redrawn at most this often, in ms.
 #define GUI_PERIOD_MS 100
@@ -742,10 +744,11 @@ static void gui_init(void) {
     return;
   }
   // With a focus manager, the screen is only shown once the menu focuses
-  // this process.
+  // this process. The GUI leaves room for the menu's status bar.
   if (driver_exists(FOCUS_CONTROL_DRIVER_NUM)) {
     focused = false;
     subscribe(FOCUS_CONTROL_DRIVER_NUM, 0, focus_upcall, NULL);
+    command(FOCUS_CONTROL_DRIVER_NUM, FOCUS_CONTROL_SET_BAR, 1, 0);
   }
 }
 
