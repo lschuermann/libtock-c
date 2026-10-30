@@ -1,17 +1,32 @@
 // BLE HID "air mouse": moves the pointer of a paired host with the board's
-// gyroscope while the BOOT button is held.
+// gyroscope while the BOOT (side) button is held. The up button is the left
+// mouse button, the left button the right mouse button. The right button
+// types a space, the down button a backspace.
 //
 // The device is always connectable and accepts any pairing request (Just
-// Works, no I/O). It exposes a single HID-over-GATT service with a relative
-// mouse report. Every TICK_MS it reads the button, the gyroscope and the
-// accelerometer. While the button is pressed, it sends the rotation since the
-// last tick as pointer motion.
+// Works, no I/O). It leaves starting the pairing to the host: a pairing that
+// the device requests asks the host's user to confirm it, and the host drops
+// the connection if they miss the dialog.
 //
-// While the button is released, the gyroscope's zero-rate offset is measured
+// A host that is still paired with the device after it lost its bonds (e.g.,
+// as the kernel's flash was rewritten) reconnects whenever the device
+// advertises, and disconnects as the device does not have its keys. After such
+// a connection, the device pauses advertising for STALE_BOND_PAUSE_MS, and
+// asks for the pairing to be removed on the host. It exposes a single HID-over-GATT service with a relative
+// mouse report and a keyboard report. Every TICK_MS it reads the buttons, the gyroscope and the
+// accelerometer. While the pointer button is pressed, it sends the rotation
+// since the last tick as pointer motion. Changes of the mouse buttons are sent
+// right away, as are changes of the keys.
+//
+// The screen shows the state of the link, the calibration, the buttons, and
+// the rotation, below the menu's status bar. It is only drawn while this
+// process is focused.
+//
+// While the pointer button is released, the gyroscope's zero-rate offset is measured
 // continuously from short windows of samples: whenever the board rests, and
 // otherwise from the average of the quiet windows of the last few seconds. No motion is
 // sent until the first such window, so moving the board at boot does not skew
-// the offset. While the button is held, the offset is left alone, so the
+// the offset. While the pointer button is held, the offset is left alone, so the
 // pointer only ever follows the board.
 //
 // The rotation is split along gravity: rotation around the vertical moves the
@@ -33,6 +48,9 @@
 #include <libtock-sync/sensors/ninedof.h>
 #include <libtock/interface/button.h>
 
+#include <u8g2-tock.h>
+#include <u8g2.h>
+
 #include "host/ble_hs.h"
 #include "host/util/util.h"
 #include "nimble/nimble_port.h"
@@ -50,7 +68,42 @@ extern uint32_t tock_hci_acl_sent;
 extern uint32_t tock_hci_acl_completed;
 
 #define DEVICE_NAME "Tock Air Mouse"
+// Advertising pause after a host reconnected with a pairing the device lost.
+#define STALE_BOND_PAUSE_MS 30000
 #define APPEARANCE_MOUSE 0x03C2
+
+// Buttons of the board: the side (BOOT) button enables the pointer, up and
+// left are the left and right mouse buttons, right and down type a space and
+// a backspace.
+#define BUTTON_RIGHT_CLICK 0
+#define BUTTON_LEFT_CLICK  1
+#define BUTTON_BACKSPACE   2
+#define BUTTON_SPACE       3
+#define BUTTON_POINTER     4
+// Mouse button bits of the mouse input report.
+#define REPORT_LEFT  0x01
+#define REPORT_RIGHT 0x02
+// Bits of the pressed keys.
+#define KEY_SPACE     0x01
+#define KEY_BACKSPACE 0x02
+// HID keyboard usages.
+#define HID_KEY_SPACE     0x2C
+#define HID_KEY_BACKSPACE 0x2A
+// Report IDs of the report map.
+#define REPORT_ID_MOUSE    1
+#define REPORT_ID_KEYBOARD 2
+
+// The kernel's focus manager control driver. Its upcall reports whether this
+// process gained (1) or lost (2) the focus, i.e., the screen.
+#define FOCUS_CONTROL_DRIVER_NUM 0xC0001
+#define FOCUS_EVENT_FOCUSED      1
+
+// The screen is redrawn at most this often, in ms.
+#define GUI_PERIOD_MS 100
+// Rows at the top of the screen covered by the menu's status bar.
+#define GUI_BAR_ROWS 8
+// Rotation rate (mdps) at the edge of the rotation visualizer.
+#define GUI_RATE_MDPS 100000
 
 // Sampling and report period. 15 ms is a common HID connection interval.
 #define TICK_MS 15
@@ -124,12 +177,14 @@ extern uint32_t tock_hci_acl_completed;
 // along, away from the user.
 static const float forward[3] = {0, 1, 0};
 
-// Report map: three buttons (always released, but hosts only treat a device
-// with buttons as a mouse) and relative 8-bit X and Y. No report ID.
+// Report map: a mouse with three buttons (left, right, and middle, which is
+// always released) and relative 8-bit X and Y, and a keyboard with modifier
+// keys (always released) and up to 6 pressed keys.
 static const uint8_t report_map[] = {
   0x05, 0x01, // Usage Page (Generic Desktop)
   0x09, 0x02, // Usage (Mouse)
   0xA1, 0x01, // Collection (Application)
+  0x85, REPORT_ID_MOUSE, // Report ID
   0x09, 0x01, //   Usage (Pointer)
   0xA1, 0x00, //   Collection (Physical)
   0x05, 0x09, //     Usage Page (Button)
@@ -153,17 +208,51 @@ static const uint8_t report_map[] = {
   0x81, 0x06, //     Input (Data, Variable, Relative)
   0xC0,       //   End Collection
   0xC0,       // End Collection
+
+  0x05, 0x01, // Usage Page (Generic Desktop)
+  0x09, 0x06, // Usage (Keyboard)
+  0xA1, 0x01, // Collection (Application)
+  0x85, REPORT_ID_KEYBOARD, // Report ID
+  0x05, 0x07, //   Usage Page (Keyboard/Keypad)
+  0x19, 0xE0, //   Usage Minimum (Left Control)
+  0x29, 0xE7, //   Usage Maximum (Right GUI)
+  0x15, 0x00, //   Logical Minimum (0)
+  0x25, 0x01, //   Logical Maximum (1)
+  0x75, 0x01, //   Report Size (1)
+  0x95, 0x08, //   Report Count (8)
+  0x81, 0x02, //   Input (Data, Variable, Absolute): modifiers
+  0x75, 0x08, //   Report Size (8)
+  0x95, 0x01, //   Report Count (1)
+  0x81, 0x03, //   Input (Constant): reserved
+  0x75, 0x08, //   Report Size (8)
+  0x95, 0x06, //   Report Count (6)
+  0x15, 0x00, //   Logical Minimum (0)
+  0x25, 0x65, //   Logical Maximum (101)
+  0x19, 0x00, //   Usage Minimum (0)
+  0x29, 0x65, //   Usage Maximum (101)
+  0x81, 0x00, //   Input (Data, Array): keys
+  0xC0,       // End Collection
 };
 
 // bcdHID 1.11, country code 0, flags: normally connectable.
 static const uint8_t hid_info[] = {0x11, 0x01, 0x00, 0x02};
-// Report ID 0 (the map has none), report type 1 (input).
-static const uint8_t report_reference[] = {0x00, 0x01};
+// Report ID and report type 1 (input) of the mouse and keyboard reports.
+static const uint8_t report_reference[]          = {REPORT_ID_MOUSE, 0x01};
+static const uint8_t keyboard_report_reference[] = {REPORT_ID_KEYBOARD, 0x01};
 
 static uint8_t own_addr_type;
 static uint16_t input_report_handle;
+static uint16_t keyboard_report_handle;
 static uint16_t conn_handle = BLE_HS_CONN_HANDLE_NONE;
 static bool notify_enabled;
+// The bond store's read function, which `store_read_check` wraps.
+static ble_store_read_fn* store_read;
+// The host of the current connection is paired with keys the device lost.
+static bool stale_bond;
+// Advertising is paused after such a connection.
+static bool adv_paused;
+static struct ble_npl_callout adv_callout;
+static bool keyboard_notify_enabled;
 
 // The gyroscope's zero-rate offset, in mdps.
 static float gyro_bias[3];
@@ -190,7 +279,25 @@ static float gravity[3];
 // Fractions of a pointer count not yet sent.
 static float acc_x, acc_y;
 static bool was_pressed;
+// Mouse buttons in the last report sent.
+static uint8_t sent_buttons;
+// Keys (KEY_*) in the last keyboard report sent.
+static uint8_t sent_keys;
 static struct ble_npl_callout tick_callout;
+
+// The screen, if there is one.
+static u8g2_t u8g2;
+static bool gui_available;
+// Whether this process is focused, i.e., shown on the screen.
+static bool focused = true;
+// Redraw at once, e.g., after gaining the focus or a button change.
+static bool gui_dirty = true;
+static uint32_t gui_drawn_at;
+// What the screen shows: the mouse buttons, the keys, and the yaw and pitch
+// rates (mdps) of the last tick.
+static uint8_t gui_buttons;
+static uint8_t gui_keys;
+static int gui_yaw, gui_pitch;
 
 // Debug statistics, printed and reset once per second while pressed.
 static int stat_ticks, stat_reports, stat_failed, stat_dx, stat_dy, stat_repeats, stat_errors;
@@ -228,7 +335,8 @@ struct hid_attr {
   uint16_t len;
 };
 
-static const uint8_t idle_report[3] = {0};
+static const uint8_t idle_report[3]          = {0};
+static const uint8_t idle_keyboard_report[8] = {0};
 
 static const struct hid_attr attr_info   = {"HID information", hid_info, sizeof(hid_info)};
 static const struct hid_attr attr_map    = {"report map", report_map, sizeof(report_map)};
@@ -236,6 +344,10 @@ static const struct hid_attr attr_ctrl   = {"HID control point", NULL, 0};
 static const struct hid_attr attr_report = {"input report", idle_report, sizeof(idle_report)};
 static const struct hid_attr attr_ref    = {"report reference", report_reference,
   sizeof(report_reference)};
+static const struct hid_attr attr_keyboard_report = {"keyboard input report", idle_keyboard_report,
+  sizeof(idle_keyboard_report)};
+static const struct hid_attr attr_keyboard_ref = {"keyboard report reference",
+  keyboard_report_reference, sizeof(keyboard_report_reference)};
 
 static int hid_access(uint16_t conn __attribute__((unused)),
                       uint16_t attr_handle __attribute__((unused)),
@@ -297,6 +409,22 @@ static const struct ble_gatt_svc_def services[] = {
             .att_flags = BLE_ATT_F_READ | BLE_ATT_F_READ_ENC,
             .access_cb = hid_access,
             .arg       = (void*)&attr_ref,
+          },
+          { 0 },
+        },
+      },
+      {
+        .uuid        = BLE_UUID16_DECLARE(0x2A4D), // Report
+        .access_cb   = hid_access,
+        .arg         = (void*)&attr_keyboard_report,
+        .val_handle  = &keyboard_report_handle,
+        .flags       = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC | BLE_GATT_CHR_F_NOTIFY,
+        .descriptors = (struct ble_gatt_dsc_def[]) {
+          {
+            .uuid      = BLE_UUID16_DECLARE(0x2908), // Report Reference
+            .att_flags = BLE_ATT_F_READ | BLE_ATT_F_READ_ENC,
+            .access_cb = hid_access,
+            .arg       = (void*)&attr_keyboard_ref,
           },
           { 0 },
         },
@@ -560,9 +688,159 @@ static void link_check(void) {
   }
 }
 
+// Sends a report of the mouse buttons and the motion, if the host subscribed
+// and there is anything new to report.
+static void send_report(uint8_t buttons, int dx, int dy) {
+  if (!notify_enabled || (dx == 0 && dy == 0 && buttons == sent_buttons)) return;
+
+  uint8_t report[3]  = {buttons, (uint8_t)(int8_t)dx, (uint8_t)(int8_t)dy};
+  uint32_t t0        = ble_npl_time_get();
+  struct os_mbuf* om = ble_hs_mbuf_from_flat(report, sizeof(report));
+  // Out of buffers or a full queue only drops this tick's motion; a button
+  // change is sent again on the next tick.
+  if (om && ble_gatts_notify_custom(conn_handle, input_report_handle, om) == 0) {
+    sent_buttons = buttons;
+    stat_reports++;
+    stat_dx += dx;
+    stat_dy += dy;
+  } else {
+    stat_failed++;
+  }
+  uint32_t ms = took("notify", t0);
+  if (ms > stat_max_notify) stat_max_notify = ms;
+}
+
+// Sends a keyboard report of the pressed keys (KEY_*), if the host subscribed
+// and they changed.
+static void send_keys(uint8_t keys) {
+  if (!keyboard_notify_enabled || keys == sent_keys) return;
+
+  // Modifiers, reserved, and up to 6 keys.
+  uint8_t report[8] = {0};
+  int n = 2;
+  if (keys & KEY_SPACE) report[n++] = HID_KEY_SPACE;
+  if (keys & KEY_BACKSPACE) report[n++] = HID_KEY_BACKSPACE;
+
+  struct os_mbuf* om = ble_hs_mbuf_from_flat(report, sizeof(report));
+  // On failure, the keys are sent again on the next tick.
+  if (om && ble_gatts_notify_custom(conn_handle, keyboard_report_handle, om) == 0) {
+    sent_keys = keys;
+  }
+}
+
+// Upcall of the focus manager: this process gained or lost the screen.
+static void focus_upcall(int event, __attribute__((unused)) int unused1,
+                         __attribute__((unused)) int unused2, __attribute__((unused)) void* opaque) {
+  focused = event == FOCUS_EVENT_FOCUSED;
+  if (focused) gui_dirty = true;
+}
+
+static void gui_init(void) {
+  gui_available = u8g2_tock_init(&u8g2) == 0;
+  if (!gui_available) {
+    printf("[mouse] no screen\n");
+    return;
+  }
+  // With a focus manager, the screen is only shown once the menu focuses
+  // this process.
+  if (driver_exists(FOCUS_CONTROL_DRIVER_NUM)) {
+    focused = false;
+    subscribe(FOCUS_CONTROL_DRIVER_NUM, 0, focus_upcall, NULL);
+  }
+}
+
+// Draws a mouse button or key: `label` in a box, filled while pressed.
+static void gui_draw_button(int x, int y, const char* label, bool pressed) {
+  const int w = 16, h = 16;
+  if (pressed) {
+    u8g2_DrawBox(&u8g2, x, y, w, h);
+    u8g2_SetDrawColor(&u8g2, 0);
+  } else {
+    u8g2_DrawFrame(&u8g2, x, y, w, h);
+  }
+  u8g2_DrawStr(&u8g2, x + (w - u8g2_GetStrWidth(&u8g2, label)) / 2, y + h - 4, label);
+  u8g2_SetDrawColor(&u8g2, 1);
+}
+
+// Draws the rotation rate as a dot that moves the way the pointer would, in a
+// square at (x, y) of `size` pixels.
+static void gui_draw_rotation(int x, int y, int size) {
+  int r  = size / 2;
+  int cx = x + r, cy = y + r;
+  u8g2_DrawFrame(&u8g2, x, y, size, size);
+  for (int i = 2; i < size - 2; i += 3) {
+    u8g2_DrawPixel(&u8g2, x + i, cy);
+    u8g2_DrawPixel(&u8g2, cx, y + i);
+  }
+
+  if (!calibrated) {
+    u8g2_DrawStr(&u8g2, cx - u8g2_GetStrWidth(&u8g2, "?") / 2, cy + 4, "?");
+    return;
+  }
+
+  // Positive yaw moves the pointer left, positive pitch down.
+  int px = cx - (int)((long)gui_yaw * (r - 3) / GUI_RATE_MDPS);
+  int py = cy + (int)((long)gui_pitch * (r - 3) / GUI_RATE_MDPS);
+  if (px < x + 3) px = x + 3;
+  if (px > x + size - 4) px = x + size - 4;
+  if (py < y + 3) py = y + 3;
+  if (py > y + size - 4) py = y + size - 4;
+  u8g2_DrawLine(&u8g2, cx, cy, px, py);
+  if (was_pressed) {
+    u8g2_DrawDisc(&u8g2, px, py, 2, U8G2_DRAW_ALL);
+  } else {
+    u8g2_DrawCircle(&u8g2, px, py, 2, U8G2_DRAW_ALL);
+  }
+}
+
+static void gui_draw(void) {
+  char line[16];
+  u8g2_ClearBuffer(&u8g2);
+  u8g2_SetFont(&u8g2, u8g2_font_6x10_tr);
+
+  // The menu's status bar covers the top GUI_BAR_ROWS rows.
+  int top = GUI_BAR_ROWS;
+  const char* link = adv_paused ? "stale"
+                     : conn_handle == BLE_HS_CONN_HANDLE_NONE ? "adv"
+                     : notify_enabled ? "ready" : "conn";
+  snprintf(line, sizeof(line), "BLE: %s", link);
+  u8g2_DrawStr(&u8g2, 0, top + 10, line);
+  u8g2_DrawStr(&u8g2, 0, top + 21, calibrated ? "Gyro: ok" : "Gyro: calib");
+
+  if (was_pressed) {
+    u8g2_DrawBox(&u8g2, 0, top + 24, 70, 12);
+    u8g2_SetDrawColor(&u8g2, 0);
+    u8g2_DrawStr(&u8g2, 2, top + 33, "POINTER ON");
+    u8g2_SetDrawColor(&u8g2, 1);
+  } else {
+    u8g2_DrawStr(&u8g2, 2, top + 33, "pointer off");
+  }
+
+  gui_draw_button(0, top + 39, "L", gui_buttons & REPORT_LEFT);
+  gui_draw_button(18, top + 39, "R", gui_buttons & REPORT_RIGHT);
+  gui_draw_button(36, top + 39, "SP", gui_keys & KEY_SPACE);
+  gui_draw_button(54, top + 39, "BS", gui_keys & KEY_BACKSPACE);
+
+  int size = u8g2_GetDisplayHeight(&u8g2) - top - 2;
+  gui_draw_rotation(u8g2_GetDisplayWidth(&u8g2) - size, top + 2, size);
+
+  u8g2_SendBuffer(&u8g2);
+}
+
+// Redraws the screen if it is shown, and changed or GUI_PERIOD_MS passed.
+static void gui_update(void) {
+  if (!gui_available || !focused) return;
+  uint32_t now = ble_npl_time_get();
+  if (!gui_dirty && now - gui_drawn_at < GUI_PERIOD_MS) return;
+  gui_dirty    = false;
+  gui_drawn_at = now;
+  gui_draw();
+}
+
 static void tick(struct ble_npl_event* ev __attribute__((unused))) {
   ble_npl_callout_reset(&tick_callout, ble_npl_time_ms_to_ticks32(TICK_MS));
   link_check();
+  gui_update();
 
   uint32_t now   = ble_npl_time_get();
   uint32_t dt_ms = last_tick == 0 ? TICK_MS : now - last_tick;
@@ -573,13 +851,26 @@ static void tick(struct ble_npl_event* ev __attribute__((unused))) {
   if (dt_ms > MAX_DT_MS) dt_ms = MAX_DT_MS;
   float dt = dt_ms / 1000.0f;
 
-  int pressed = 0;
-  libtock_button_read(0, &pressed);
+  int pressed = 0, left = 0, right = 0, space = 0, backspace = 0;
+  libtock_button_read(BUTTON_POINTER, &pressed);
+  libtock_button_read(BUTTON_LEFT_CLICK, &left);
+  libtock_button_read(BUTTON_RIGHT_CLICK, &right);
+  libtock_button_read(BUTTON_SPACE, &space);
+  libtock_button_read(BUTTON_BACKSPACE, &backspace);
+  uint8_t buttons = (left ? REPORT_LEFT : 0) | (right ? REPORT_RIGHT : 0);
+  uint8_t keys    = (space ? KEY_SPACE : 0) | (backspace ? KEY_BACKSPACE : 0);
+  if (buttons != gui_buttons || keys != gui_keys) {
+    gui_buttons = buttons;
+    gui_keys    = keys;
+    gui_dirty   = true;
+  }
+  send_keys(keys);
   if (pressed != was_pressed) {
     was_pressed = pressed;
+    gui_dirty   = true;
     rest_reset();
     acc_x       = acc_y = 0;
-    printf("[mouse] BOOT button %s%s%s\n", pressed ? "pressed" : "released",
+    printf("[mouse] pointer button %s%s%s\n", pressed ? "pressed" : "released",
            pressed && !calibrated ? " (gyroscope not calibrated, waiting for the board to rest)" : "",
            pressed && !notify_enabled ? " (no host subscribed, not sending)" : "");
     if (pressed) {
@@ -603,12 +894,14 @@ static void tick(struct ble_npl_event* ev __attribute__((unused))) {
   }
   if (rc != RETURNCODE_SUCCESS) {
     printf("[mouse] IMU read failed: %d\n", rc);
+    send_report(buttons, 0, 0);
     return;
   }
   // The driver reports a failed I2C transfer as an all-zero reading. The
   // accelerometer always measures gravity, so it is never all zero.
   if ((g[0] == 0 && g[1] == 0 && g[2] == 0) || (a[0] == 0 && a[1] == 0 && a[2] == 0)) {
     stat_errors++;
+    send_report(buttons, 0, 0);
     return;
   }
   if (g[0] == last_raw[0] && g[1] == last_raw[1] && g[2] == last_raw[2]) stat_repeats++;
@@ -619,34 +912,29 @@ static void tick(struct ble_npl_event* ev __attribute__((unused))) {
   }
   track_gravity(g, a, dt, pressed);
 
+  // The rotation is shown on the screen whenever the offset is known, and
+  // moves the pointer while the pointer button is pressed.
+  float across[3], turn[3];
+  bool axes   = calibrated && pointer_axes(across, turn);
+  float yaw   = 0, pitch = 0;
+  if (axes) {
+    float w[3] = {g[0], g[1], g[2]};
+    yaw   = dot(w, turn);
+    pitch = dot(w, across);
+  }
+  gui_yaw   = (int)yaw;
+  gui_pitch = (int)pitch;
+
+  int dx = 0, dy = 0;
+  if (pressed && axes) {
+    add_rotation(yaw, pitch, dt);
+    take_counts(&dx, &dy);
+  }
+  send_report(buttons, dx, dy);
+
   if (!pressed || !calibrated) {
     stat_repeats = 0;
     return;
-  }
-
-  float across[3], turn[3];
-  if (!pointer_axes(across, turn)) return;
-  float w[3]  = {g[0], g[1], g[2]};
-  float yaw   = dot(w, turn);
-  float pitch = dot(w, across);
-  add_rotation(yaw, pitch, dt);
-  int dx, dy;
-  take_counts(&dx, &dy);
-
-  if (notify_enabled && (dx != 0 || dy != 0)) {
-    uint8_t report[3] = {0, (uint8_t)(int8_t)dx, (uint8_t)(int8_t)dy};
-    t0 = ble_npl_time_get();
-    struct os_mbuf* om = ble_hs_mbuf_from_flat(report, sizeof(report));
-    // Out of buffers or a full queue only drops this tick's motion.
-    if (om && ble_gatts_notify_custom(conn_handle, input_report_handle, om) == 0) {
-      stat_reports++;
-      stat_dx += dx;
-      stat_dy += dy;
-    } else {
-      stat_failed++;
-    }
-    ms = took("notify", t0);
-    if (ms > stat_max_notify) stat_max_notify = ms;
   }
 
   stat_ticks++;
@@ -665,6 +953,33 @@ static void tick(struct ble_npl_event* ev __attribute__((unused))) {
     stat_max_gyro = stat_max_accel = stat_max_notify = 0;
     stat_since    = ble_npl_time_get();
   }
+}
+
+// Wraps the bond store's reads. NimBLE reads the device's keys for a peer
+// only when the peer restores encryption with them, so a miss means that it
+// is paired with keys the device lost.
+static int store_read_check(int obj_type, const union ble_store_key* key,
+                            union ble_store_value* value) {
+  int rc = store_read(obj_type, key, value);
+  if (obj_type == BLE_STORE_OBJ_TYPE_OUR_SEC && rc == BLE_HS_ENOENT && !stale_bond) {
+    stale_bond = true;
+    gui_dirty  = true;
+    uint8_t own[6] = {0};
+    ble_hs_id_copy_addr(own_addr_type, own, NULL);
+    const uint8_t* peer = key->sec.peer_addr.val;
+    printf("[mouse] host %02x:%02x:%02x:%02x:%02x:%02x is paired with keys this device lost; "
+           "remove the pairing on the host (e.g., `bluetoothctl remove "
+           "%02X:%02X:%02X:%02X:%02X:%02X`) and pair again\n",
+           peer[5], peer[4], peer[3], peer[2], peer[1], peer[0],
+           own[5], own[4], own[3], own[2], own[1], own[0]);
+  }
+  return rc;
+}
+
+static void adv_resume(struct ble_npl_event* ev __attribute__((unused))) {
+  adv_paused = false;
+  gui_dirty  = true;
+  advertise();
 }
 
 static void print_conn(const char* what, uint16_t handle) {
@@ -689,11 +1004,8 @@ static int gap_event(struct ble_gap_event* event, void* arg __attribute__((unuse
       conn_handle = event->connect.conn_handle;
       print_conn("connected", conn_handle);
       link_start();
-      // Ask the host to pair (or to re-encrypt if it is already bonded), so
-      // the encrypted HID attributes are readable without a failed access
-      // first.
-      int rc = ble_gap_security_initiate(conn_handle);
-      if (rc != 0) printf("[mouse] security_initiate failed: %d\n", rc);
+      // The host pairs, or re-encrypts if it is bonded, on its own: as the
+      // user pairs the device, or when it reads the encrypted HID attributes.
       // Ask for a short connection interval for smooth motion. The host
       // decides.
       struct ble_gap_upd_params params = {
@@ -702,7 +1014,7 @@ static int gap_event(struct ble_gap_event* event, void* arg __attribute__((unuse
         .latency  = 0,
         .supervision_timeout = 400, // 4 s
       };
-      rc = ble_gap_update_params(conn_handle, &params);
+      int rc = ble_gap_update_params(conn_handle, &params);
       if (rc != 0) printf("[mouse] update_params failed: %d\n", rc);
       break;
     }
@@ -711,7 +1023,19 @@ static int gap_event(struct ble_gap_event* event, void* arg __attribute__((unuse
       printf("[mouse] disconnected; reason=0x%x\n", event->disconnect.reason);
       conn_handle    = BLE_HS_CONN_HANDLE_NONE;
       notify_enabled = false;
-      advertise();
+      keyboard_notify_enabled = false;
+      sent_buttons   = 0;
+      sent_keys      = 0;
+      if (stale_bond) {
+        // The host would reconnect at once, and fail again.
+        stale_bond = false;
+        adv_paused = true;
+        gui_dirty  = true;
+        printf("[mouse] not advertising for %d s\n", STALE_BOND_PAUSE_MS / 1000);
+        ble_npl_callout_reset(&adv_callout, ble_npl_time_ms_to_ticks32(STALE_BOND_PAUSE_MS));
+      } else {
+        advertise();
+      }
       break;
 
     case BLE_GAP_EVENT_CONN_UPDATE:
@@ -726,6 +1050,7 @@ static int gap_event(struct ble_gap_event* event, void* arg __attribute__((unuse
       if (event->enc_change.status == 0) {
         print_conn("encryption on", event->enc_change.conn_handle);
       } else {
+        // The connection stays up, so the host can pair again.
         printf("[mouse] encryption failed; status=%d\n", event->enc_change.status);
       }
       break;
@@ -745,6 +1070,10 @@ static int gap_event(struct ble_gap_event* event, void* arg __attribute__((unuse
         notify_enabled = event->subscribe.cur_notify;
         printf("[mouse] host %s input reports\n",
                notify_enabled ? "subscribed to" : "unsubscribed from");
+      } else if (event->subscribe.attr_handle == keyboard_report_handle) {
+        keyboard_notify_enabled = event->subscribe.cur_notify;
+        printf("[mouse] host %s keyboard input reports\n",
+               keyboard_notify_enabled ? "subscribed to" : "unsubscribed from");
       }
       break;
 
@@ -819,7 +1148,8 @@ static void on_reset(int reason) {
 }
 
 int main(void) {
-  printf("\n[mouse] BLE HID air mouse: hold BOOT and move the board\n");
+  printf("\n[mouse] BLE HID air mouse: hold BOOT and move the board; up and left "
+         "are the left and right mouse buttons, right and down type space and backspace\n");
 
   if (!libtocksync_ninedof_exists()) {
     printf("[mouse] no ninedof driver\n");
@@ -830,6 +1160,7 @@ int main(void) {
     return 1;
   }
   printf("[mouse] calibrating the gyroscope while the board rests\n");
+  gui_init();
 
   nimble_port_init();
 
@@ -845,6 +1176,8 @@ int main(void) {
   ble_svc_gap_init();
   ble_svc_gatt_init();
   ble_store_config_init();
+  store_read = ble_hs_cfg.store_read_cb;
+  if (store_read != NULL) ble_hs_cfg.store_read_cb = store_read_check;
 
   int rc = ble_gatts_count_cfg(services);
   if (rc != 0) {
@@ -860,6 +1193,7 @@ int main(void) {
   ble_svc_gap_device_name_set(DEVICE_NAME);
   ble_svc_gap_device_appearance_set(APPEARANCE_MOUSE);
 
+  ble_npl_callout_init(&adv_callout, nimble_port_get_dflt_eventq(), adv_resume, NULL);
   ble_npl_callout_init(&tick_callout, nimble_port_get_dflt_eventq(), tick, NULL);
   ble_npl_callout_reset(&tick_callout, ble_npl_time_ms_to_ticks32(TICK_MS));
 
