@@ -5,6 +5,7 @@
 #include <u8g2.h>
 
 #include <libtock-sync/display/screen.h>
+#include <libtock/display/syscalls/screen_syscalls.h>
 
 #include "u8g2-tock.h"
 
@@ -72,6 +73,11 @@ static uint8_t u8x8_d_ssd1306_tock(u8x8_t *u8x8,
   return 1;
 }
 
+// The framebuffer that is shared with the kernel, while u8g2 draws into the
+// other one (`u8g2->tile_buf_ptr`). The kernel may read a shared framebuffer at
+// any time, so it must not be modified while it is shared.
+static uint8_t* shared_buf = NULL;
+
 // Initialize the u8g2 library for Tock use. Call this before using the rest of
 // the library.
 int u8g2_tock_init(u8g2_t *u8g2) {
@@ -89,6 +95,10 @@ int u8g2_tock_init(u8g2_t *u8g2) {
     return -1;
   }
   uint8_t* buf = (uint8_t*) calloc(1, screen_bytes);
+  shared_buf = (uint8_t*) calloc(1, screen_bytes);
+  if (buf == NULL || shared_buf == NULL) {
+    return -1;
+  }
 
   // Setup the u8g2 struct.
   uint8_t tile_buf_height = u8g2_GetU8x8(u8g2)->display_info->tile_height;
@@ -107,15 +117,30 @@ void u8g2_ClearBuffer(u8g2_t *u8g2) {
 }
 
 // Send entire buffer via Tock syscalls.
+//
+// The drawn buffer stays shared with the kernel until the next call, so that
+// the kernel can redraw it at any time. u8g2 continues drawing on a copy of it,
+// in the buffer that was shared before.
 void u8g2_SendBuffer(u8g2_t *u8g2) {
+  size_t len = page_size_bytes(u8g2);
 
   // Set the frame to the entire region.
   uint16_t width = u8g2_GetU8x8(u8g2)->display_info->pixel_width;
   uint16_t height = u8g2_GetU8x8(u8g2)->display_info->pixel_height;
   libtocksync_screen_set_frame(0, 0, width, height);
 
-  // Write the data to the screen.
-  libtocksync_screen_write(u8g2->tile_buf_ptr, page_size_bytes(u8g2), page_size_bytes(u8g2));
+  // Share the drawn buffer, which un-shares the previous one, and write it to
+  // the screen.
+  uint8_t* drawn = u8g2->tile_buf_ptr;
+  if (libtock_screen_set_readonly_allow(drawn, len) == RETURNCODE_SUCCESS &&
+      libtock_screen_command_write(len) == RETURNCODE_SUCCESS) {
+    libtocksync_screen_yield_wait_for();
+  }
+
+  // Continue drawing on the previously shared buffer.
+  memcpy(shared_buf, drawn, len);
+  u8g2->tile_buf_ptr = shared_buf;
+  shared_buf = drawn;
 }
 
 
