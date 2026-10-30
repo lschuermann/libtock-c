@@ -15,9 +15,11 @@
 #define FOCUS_CONTROL_DRIVER_NUM 0xC0001
 #define FOCUS_CONTROL_FOCUS_PROCESS  1
 #define FOCUS_CONTROL_FOCUS_MENU     2
-#define FOCUS_CONTROL_SET_BAR        3
 #define FOCUS_CONTROL_SET_POWER      4
 #define FOCUS_CONTROL_SET_BRIGHTNESS 5
+// Focus event: the menu gained the focus, e.g., as the focused process
+// returned it.
+#define FOCUS_EVENT_FOCUSED 1
 
 // The kernel's MAX17043 fuel gauge driver.
 #define MAX17043_DRIVER_NUM   0xC0000
@@ -40,7 +42,8 @@ enum {
   BUTTON_COUNT,
 };
 
-// Rows of the status bar, which the menu draws over the focused process.
+// Rows of the status bar, which is shown over the focused process if it asks
+// for it.
 #define BAR_ROWS 8
 // Rows of the menu's list entries.
 #define ROW_HEIGHT 11
@@ -72,8 +75,7 @@ static uint32_t focused_process;
 static char focused_name[NAME_LEN];
 
 // Settings.
-static int brightness_level = BRIGHTNESS_LEVELS;
-static bool bar_enabled     = true;
+static int brightness_level = 2;
 static size_t blank_timeout = 2;
 
 // Screen blanking.
@@ -156,6 +158,18 @@ static void focus_menu(void) {
   }
 }
 
+static void focus_event(int                          event,
+                        __attribute__ ((unused)) int unused1,
+                        __attribute__ ((unused)) int unused2,
+                        __attribute__ ((unused)) void* opaque) {
+  if (event == FOCUS_EVENT_FOCUSED && !menu_focused) {
+    menu_focused = true;
+    page         = PAGE_MAIN;
+    selected     = 0;
+    redraw       = true;
+  }
+}
+
 // Navigation on the main page: the processes, then "Settings".
 static void main_page_button(int button) {
   int entries = process_count + 1;
@@ -179,7 +193,7 @@ static void main_page_button(int button) {
 }
 
 // Settings page entries.
-enum { SETTING_BRIGHTNESS, SETTING_BAR, SETTING_BLANK, SETTING_BACK, SETTING_COUNT };
+enum { SETTING_BRIGHTNESS, SETTING_BLANK, SETTING_BACK, SETTING_COUNT };
 
 static void settings_page_button(int button) {
   int delta = 0;
@@ -215,10 +229,6 @@ static void settings_page_button(int button) {
       if (brightness_level < 1) brightness_level = 1;
       if (brightness_level > BRIGHTNESS_LEVELS) brightness_level = BRIGHTNESS_LEVELS;
       set_brightness();
-      break;
-    case SETTING_BAR:
-      bar_enabled = !bar_enabled;
-      focus_control(FOCUS_CONTROL_SET_BAR, bar_enabled);
       break;
     case SETTING_BLANK:
       blank_timeout = (blank_timeout + BLANK_TIMEOUT_COUNT + delta) % BLANK_TIMEOUT_COUNT;
@@ -340,7 +350,8 @@ static void draw(void) {
   u8g2_ClearBuffer(&u8g2);
 
   if (!menu_focused) {
-    // Only the status bar is shown over the focused process.
+    // Only the status bar can be shown over the focused process, if it asks
+    // for it.
     draw_bar(focused_name);
     u8g2_SendBuffer(&u8g2);
     return;
@@ -363,9 +374,6 @@ static void draw(void) {
 
     snprintf(line, sizeof(line), "Brightness  %d/%d", brightness_level, BRIGHTNESS_LEVELS);
     draw_row(SETTING_BRIGHTNESS, line, selected == SETTING_BRIGHTNESS);
-
-    snprintf(line, sizeof(line), "Status bar  %s", bar_enabled ? "on" : "off");
-    draw_row(SETTING_BAR, line, selected == SETTING_BAR);
 
     uint32_t timeout = blank_timeouts_s[blank_timeout];
     if (timeout == 0) {
@@ -393,9 +401,9 @@ int main(void) {
 
   // Take the screen, in case the menu was restarted.
   focus_menu();
-  focus_control(FOCUS_CONTROL_SET_BAR, bar_enabled);
   set_brightness();
 
+  subscribe(FOCUS_CONTROL_DRIVER_NUM, 0, focus_event, NULL);
   for (int i = 0; i < BUTTON_COUNT; i++) {
     libtock_button_notify_on_press(i, button_callback);
   }
@@ -423,7 +431,7 @@ int main(void) {
     if (redraw && !blanked) {
       redraw = false;
       if (menu_focused) refresh_processes();
-      if (menu_focused || bar_enabled) draw();
+      draw();
     }
 
     yield();

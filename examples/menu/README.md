@@ -9,10 +9,11 @@ kernel's focus manager (`capsules_extra::focus`), such as the
   if it is stopped.
 - Holding the down and side buttons for 2 seconds returns to the menu from any
   process. The menu also takes the screen back when the focused process stops
-  or faults.
-- Settings: screen brightness, a status bar (process name and battery level)
-  over the top 8 rows of the focused process, and blanking the screen after a
-  period without button presses. Any button wakes the screen up again.
+  or faults, and gets it back when the process returns it.
+- Settings: screen brightness, and blanking the screen after a period without
+  button presses. Any button wakes the screen up again.
+- Draws a status bar (process name and battery level), which is shown over
+  the top 8 rows of the focused process if it asks for it.
 
 Buttons: 0 left, 1 up, 2 down, 3 right, 4 side. Up/down move, right or side
 select, left goes back.
