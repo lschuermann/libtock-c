@@ -10,6 +10,7 @@
 #include <libtock/kernel/process_info.h>
 #include <libtock/services/alarm.h>
 #include <libtock/tock.h>
+#include <libtock-sync/services/alarm.h>
 
 // The kernel's focus manager control driver.
 #define FOCUS_CONTROL_DRIVER_NUM 0xC0001
@@ -21,6 +22,15 @@
 // returned it.
 #define FOCUS_EVENT_FOCUSED 1
 
+// The kernel's driver that lets the menu erase the whole key-value store, the
+// stored data of every process.
+#define KV_WIPE_DRIVER_NUM 0xC0002
+#define KV_WIPE_CMD_WIPE   1
+// Tries while the store is busy, e.g., with the last operation of a process
+// that was just terminated, and the delay between them.
+#define KV_WIPE_TRIES    20
+#define KV_WIPE_RETRY_MS 50
+
 // The kernel's MAX17043 fuel gauge driver.
 #define MAX17043_DRIVER_NUM   0xC0000
 #define MAX17043_CMD_READ_SOC 2
@@ -30,6 +40,11 @@
 #define PROCESS_STATE_FAULTED    4
 #define PROCESS_STATE_TERMINATED 5
 #define PROCESS_STATE_UNKNOWN    0xFF
+
+// Process state changes of the process info driver.
+#define PROCESS_CMD_START     1
+#define PROCESS_CMD_TERMINATE 4
+#define PROCESS_CMD_BOOT      5
 
 #define MENU_NAME "menu"
 
@@ -67,7 +82,7 @@ static char process_names[MAX_PROCESSES][NAME_LEN];
 static int process_count;
 
 // UI state.
-enum page { PAGE_MAIN, PAGE_SETTINGS };
+enum page { PAGE_MAIN, PAGE_SETTINGS, PAGE_CONFIRM_CLEAR };
 static enum page page = PAGE_MAIN;
 static int selected;
 static bool menu_focused = true;
@@ -89,6 +104,12 @@ static int battery_percent = -1;
 static bool redraw         = true;
 static bool battery_due    = true;
 static bool check_focused  = false;
+static bool clear_due      = false;
+
+// Whether the kernel lets the menu erase the key-value store, and the outcome
+// of the last time it did, shown on the settings page until the next press.
+static bool kv_wipe_available;
+static const char* clear_notice;
 
 static libtock_alarm_t second_alarm;
 static libtock_alarm_t reclaim_alarm;
@@ -136,9 +157,14 @@ static void refresh_processes(void) {
 
 static void focus_process(int index) {
   uint32_t process_id = process_ids[index];
-  if (process_state(process_id) == PROCESS_STATE_STOPPED) {
+  int state = process_state(process_id);
+  if (state == PROCESS_STATE_STOPPED) {
     // Start the process.
-    libtock_process_info_set_process_state(process_id, 1);
+    libtock_process_info_set_process_state(process_id, PROCESS_CMD_START);
+  } else if (state == PROCESS_STATE_TERMINATED) {
+    // Restart a process that exited (or was terminated by clearing the
+    // storage), rather than focusing one that cannot draw.
+    libtock_process_info_set_process_state(process_id, PROCESS_CMD_BOOT);
   }
 
   if (focus_control(FOCUS_CONTROL_FOCUS_PROCESS, process_id) == RETURNCODE_SUCCESS) {
@@ -192,20 +218,71 @@ static void main_page_button(int button) {
   }
 }
 
-// Settings page entries.
-enum { SETTING_BRIGHTNESS, SETTING_BLANK, SETTING_BACK, SETTING_COUNT };
+// Settings page entries. "Clear storage" is skipped if the kernel does not
+// offer it.
+enum { SETTING_BRIGHTNESS, SETTING_BLANK, SETTING_CLEAR, SETTING_BACK, SETTING_COUNT };
+
+static int setting_step(int from, int step) {
+  int next = (from + SETTING_COUNT + step) % SETTING_COUNT;
+  if (next == SETTING_CLEAR && !kv_wipe_available) {
+    next = (next + SETTING_COUNT + step) % SETTING_COUNT;
+  }
+  return next;
+}
+
+// The confirmation prompt for clearing the storage: right clears it, any
+// other button returns to the settings.
+static void confirm_clear_button(int button) {
+  page = PAGE_SETTINGS;
+  if (button == BUTTON_RIGHT) clear_due = true;
+}
+
+// Terminates the other processes, erases the key-value store, and boots the
+// processes that were running again. Terminating them first keeps them from
+// writing back data they hold in memory, and they start over without it.
+// Stopped processes stay terminated until they are selected.
+static void clear_storage(void) {
+  bool restart[MAX_PROCESSES] = {false};
+  refresh_processes();
+  for (int i = 0; i < process_count; i++) {
+    int state = process_state(process_ids[i]);
+    if (state == PROCESS_STATE_TERMINATED || state == PROCESS_STATE_FAULTED ||
+        state == PROCESS_STATE_UNKNOWN) {
+      continue;
+    }
+    restart[i] = state != PROCESS_STATE_STOPPED;
+    libtock_process_info_set_process_state(process_ids[i], PROCESS_CMD_TERMINATE);
+  }
+
+  returncode_t ret = RETURNCODE_EBUSY;
+  for (int tries = 0; tries < KV_WIPE_TRIES && ret == RETURNCODE_EBUSY; tries++) {
+    if (tries > 0) libtocksync_alarm_delay_ms(KV_WIPE_RETRY_MS);
+    ret = tock_command_return_novalue_to_returncode(command(KV_WIPE_DRIVER_NUM, KV_WIPE_CMD_WIPE, 0, 0));
+  }
+  if (ret == RETURNCODE_SUCCESS) {
+    yield_waitfor_return_t yret = yield_wait_for(KV_WIPE_DRIVER_NUM, 0);
+    ret = tock_status_to_returncode((statuscode_t) yret.data0);
+  }
+  printf("menu: clearing the storage %s (%d)\n", ret == RETURNCODE_SUCCESS ? "succeeded" : "failed", ret);
+  clear_notice = ret == RETURNCODE_SUCCESS ? "Storage cleared" : "Clearing failed";
+
+  for (int i = 0; i < process_count; i++) {
+    if (restart[i]) libtock_process_info_set_process_state(process_ids[i], PROCESS_CMD_BOOT);
+  }
+}
 
 static void settings_page_button(int button) {
   int delta = 0;
+  clear_notice = NULL;
   switch (button) {
     case BUTTON_UP:
-      selected = (selected + SETTING_COUNT - 1) % SETTING_COUNT;
+      selected = setting_step(selected, -1);
       return;
     case BUTTON_DOWN:
-      selected = (selected + 1) % SETTING_COUNT;
+      selected = setting_step(selected, 1);
       return;
     case BUTTON_LEFT:
-      if (selected == SETTING_BACK) {
+      if (selected == SETTING_BACK || selected == SETTING_CLEAR) {
         page     = PAGE_MAIN;
         selected = 0;
         return;
@@ -217,6 +294,10 @@ static void settings_page_button(int button) {
       if (selected == SETTING_BACK) {
         page     = PAGE_MAIN;
         selected = 0;
+        return;
+      }
+      if (selected == SETTING_CLEAR) {
+        page = PAGE_CONFIRM_CLEAR;
         return;
       }
       delta = 1;
@@ -284,6 +365,8 @@ static void button_callback(returncode_t ret, int button, bool pressed) {
 
   if (page == PAGE_MAIN) {
     main_page_button(button);
+  } else if (page == PAGE_CONFIRM_CLEAR) {
+    confirm_clear_button(button);
   } else {
     settings_page_button(button);
   }
@@ -367,6 +450,16 @@ static void draw(void) {
       const char* text = i < process_count ? process_names[i] : "Settings";
       draw_row(i - first, text, i == selected);
     }
+  } else if (page == PAGE_CONFIRM_CLEAR) {
+    int width = u8g2_GetDisplayWidth(&u8g2);
+    draw_bar("Clear storage?");
+    u8g2_SetFont(&u8g2, u8g2_font_6x10_tr);
+    u8g2_DrawStr(&u8g2, 0, BAR_ROWS + 12, "Erases the stored");
+    u8g2_DrawStr(&u8g2, 0, BAR_ROWS + 22, "data of all apps,");
+    u8g2_DrawStr(&u8g2, 0, BAR_ROWS + 32, "e.g. BLE bonds. Apps");
+    u8g2_DrawStr(&u8g2, 0, BAR_ROWS + 42, "restart.");
+    u8g2_DrawStr(&u8g2, 0, BAR_ROWS + 54, "<no");
+    u8g2_DrawStr(&u8g2, width - u8g2_GetStrWidth(&u8g2, ">yes"), BAR_ROWS + 54, ">yes");
   } else {
     char line[24];
     draw_bar("Settings");
@@ -383,7 +476,12 @@ static void draw(void) {
     }
     draw_row(SETTING_BLANK, line, selected == SETTING_BLANK);
 
-    draw_row(SETTING_BACK, "Back", selected == SETTING_BACK);
+    if (kv_wipe_available) {
+      draw_row(SETTING_CLEAR, clear_notice ? clear_notice : "Clear storage", selected == SETTING_CLEAR);
+    }
+    // Without "Clear storage", "Back" moves up into its row.
+    int back_row = kv_wipe_available ? SETTING_BACK : SETTING_CLEAR;
+    draw_row(back_row, "Back", selected == SETTING_BACK);
   }
 
   u8g2_SendBuffer(&u8g2);
@@ -398,6 +496,8 @@ int main(void) {
     printf("menu: no focus manager\n");
     return -1;
   }
+
+  kv_wipe_available = driver_exists(KV_WIPE_DRIVER_NUM);
 
   // Take the screen, in case the menu was restarted.
   focus_menu();
@@ -420,6 +520,18 @@ int main(void) {
           focus_menu();
         }
       }
+    }
+
+    if (clear_due) {
+      clear_due = false;
+      // Shown while the processes restart and the flash is erased.
+      u8g2_ClearBuffer(&u8g2);
+      draw_bar("Settings");
+      u8g2_SetFont(&u8g2, u8g2_font_6x10_tr);
+      u8g2_DrawStr(&u8g2, 0, BAR_ROWS + 20, "Clearing storage...");
+      u8g2_SendBuffer(&u8g2);
+      clear_storage();
+      redraw = true;
     }
 
     if (battery_due) {
