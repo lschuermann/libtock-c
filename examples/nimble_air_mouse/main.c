@@ -39,6 +39,15 @@
 // Up to a fast swing, the pointer moves in proportion to the rotation, so
 // turning the board back by the same angle returns it to the same spot,
 // however fast either way. Only fast swings get extra reach.
+//
+// Besides HID, the device has an orientation service: a client that
+// subscribes to its characteristic gets the board's orientation as a unit
+// quaternion, e.g. to show a live 3D model of the board. The orientation is
+// the gyroscope's rotation, with the tilt corrected by the accelerometer. Its
+// heading drifts (there is no compass), which is fine for showing how the
+// board moves. Updates are sent every ORIENT_PERIOD_TICKS ticks while the board
+// turns, and only while the controller has buffers to spare, so they never
+// hold up mouse reports. Nothing is sent while nobody is subscribed.
 
 #include <math.h>
 #include <stdio.h>
@@ -179,6 +188,30 @@ extern uint32_t tock_hci_acl_completed;
 // along, away from the user.
 static const float forward[3] = {0, 1, 0};
 
+// Orientation service and its characteristic: notifies the orientation as 4
+// little-endian int16, the unit quaternion w, x, y, z (board to world, world z
+// up) times ORIENT_SCALE.
+// 4f636a2e-5259-4de0-946f-c4931a5a6502
+static const ble_uuid128_t orient_svc_uuid = BLE_UUID128_INIT(
+  0x02, 0x65, 0x5a, 0x1a, 0x93, 0xc4, 0x6f, 0x94, 0xe0, 0x4d, 0x59, 0x52, 0x2e, 0x6a, 0x63, 0x4f);
+// a58c778f-862a-47b9-80ec-2eb710ed4992
+static const ble_uuid128_t orient_chr_uuid = BLE_UUID128_INIT(
+  0x92, 0x49, 0xed, 0x10, 0xb7, 0x2e, 0xec, 0x80, 0xb9, 0x47, 0x2a, 0x86, 0x8f, 0x77, 0x8c, 0xa5);
+#define ORIENT_SCALE 16384
+// Send an update at most every this many ticks, and only once the orientation
+// turned by more than ORIENT_MIN_DEG since the last one.
+#define ORIENT_PERIOD_TICKS 2
+#define ORIENT_MIN_DEG      0.3f
+// Only send while the controller has more than this many free packet buffers,
+// leaving them for mouse reports.
+#define ORIENT_MIN_FREE_PKTS 1
+// The accelerometer turns the orientation's tilt towards it at ORIENT_KP
+// (1/s), while it measures within ORIENT_TRUST_MG of 1 g. Looser than the
+// pointer's TILT_* limits: the shown tilt should settle while the board is
+// being moved around, and a slight error does not matter.
+#define ORIENT_KP       1.0f
+#define ORIENT_TRUST_MG 150
+
 // Report map: a mouse with three buttons (left, right, and middle, which is
 // always released) and relative 8-bit X and Y, and a keyboard with modifier
 // keys (always released) and up to 6 pressed keys.
@@ -255,6 +288,8 @@ static bool stale_bond;
 static bool adv_paused;
 static struct ble_npl_callout adv_callout;
 static bool keyboard_notify_enabled;
+static uint16_t orient_handle;
+static bool orient_notify_enabled;
 
 // The gyroscope's zero-rate offset, in mdps.
 static float gyro_bias[3];
@@ -278,6 +313,15 @@ static int quiet_sum[3];
 // The direction of gravity in board coordinates, as a unit vector (zero until
 // the first sample). Like the accelerometer at rest, it points up.
 static float gravity[3];
+// The board's orientation, a unit quaternion w, x, y, z turning board
+// coordinates into world coordinates (z up, heading arbitrary). Zero until the
+// first accelerometer sample.
+static float orient[4];
+// The orientation in the last update sent, and ticks since then. Sent at once
+// after a client subscribes.
+static float orient_sent[4];
+static int orient_ticks;
+static bool orient_force;
 // Fractions of a pointer count not yet sent.
 static float acc_x, acc_y;
 static bool was_pressed;
@@ -376,6 +420,24 @@ static int hid_access(uint16_t conn __attribute__((unused)),
   }
 }
 
+// The orientation, scaled to int16 little-endian w, x, y, z.
+static void orient_pack(uint8_t out[8]) {
+  for (int i = 0; i < 4; i++) {
+    int16_t v = (int16_t)lrintf(orient[i] * ORIENT_SCALE);
+    out[2 * i]     = (uint8_t)(v & 0xFF);
+    out[2 * i + 1] = (uint8_t)((uint16_t)v >> 8);
+  }
+}
+
+static int orient_access(uint16_t conn __attribute__((unused)),
+                         uint16_t attr_handle __attribute__((unused)),
+                         struct ble_gatt_access_ctxt* ctxt, void* arg __attribute__((unused))) {
+  if (ctxt->op != BLE_GATT_ACCESS_OP_READ_CHR) return BLE_ATT_ERR_UNLIKELY;
+  uint8_t value[8];
+  orient_pack(value);
+  return os_mbuf_append(ctxt->om, value, sizeof(value)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+}
+
 static const struct ble_gatt_svc_def services[] = {
   {
     .type = BLE_GATT_SVC_TYPE_PRIMARY,
@@ -430,6 +492,21 @@ static const struct ble_gatt_svc_def services[] = {
           },
           { 0 },
         },
+      },
+      { 0 },
+    },
+  },
+  {
+    // Orientation. Readable without encryption: it is not sensitive, and a
+    // client then needs no pairing of its own.
+    .type = BLE_GATT_SVC_TYPE_PRIMARY,
+    .uuid = &orient_svc_uuid.u,
+    .characteristics = (struct ble_gatt_chr_def[]) {
+      {
+        .uuid       = &orient_chr_uuid.u,
+        .access_cb  = orient_access,
+        .val_handle = &orient_handle,
+        .flags      = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY,
       },
       { 0 },
     },
@@ -571,6 +648,81 @@ static void track_gravity(const int g[3], const int a[3], float dt, bool locked)
   cross(gravity, turn, moved);
   for (int i = 0; i < 3; i++) gravity[i] += moved[i];
   normalize(gravity);
+}
+
+// Sets the orientation to one with the board's tilt as measured by `up`, the
+// (unit) accelerometer reading: the rotation turning `up` onto the world's z.
+static void orient_from_tilt(const float up[3]) {
+  if (up[2] < -0.999f) {
+    // Upside down: half a turn around x
+    orient[0] = 0, orient[1] = 1, orient[2] = 0, orient[3] = 0;
+    return;
+  }
+  // Half-way quaternion: (1 + up . z, up x z), normalized
+  float q[4] = {1 + up[2], up[1], -up[0], 0};
+  float len  = sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2]);
+  for (int i = 0; i < 4; i++) orient[i] = q[i] / len;
+}
+
+// Turns the orientation by the offset-corrected rotation rate `g` (mdps) over
+// `dt` seconds, and its tilt towards the accelerometer reading `a` (mg). Until
+// the gyroscope offset is known, it just follows the accelerometer's tilt.
+static void orient_update(const int g[3], const int a[3], float dt) {
+  float up[3] = {a[0], a[1], a[2]};
+  float a_len = sqrtf(dot(up, up));
+  if (!normalize(up)) return;
+  float* q = orient;
+  if (!calibrated || q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3] < 0.5f) {
+    orient_from_tilt(up);
+    return;
+  }
+
+  // Rotation rate in rad/s, in board coordinates
+  float w[3] = {g[0] * MDEG_TO_RAD, g[1] * MDEG_TO_RAD, g[2] * MDEG_TO_RAD};
+  if (fabsf(a_len - 1000) < ORIENT_TRUST_MG) {
+    // The world's up in board coordinates, as estimated (the third row of the
+    // rotation matrix), and the rotation that turns it towards the measured
+    // one (cf. track_gravity)
+    float est[3] = {2 * (q[1] * q[3] - q[0] * q[2]), 2 * (q[2] * q[3] + q[0] * q[1]),
+                    1 - 2 * (q[1] * q[1] + q[2] * q[2])};
+    float err[3];
+    cross(up, est, err);
+    for (int i = 0; i < 3; i++) w[i] += ORIENT_KP * err[i];
+  }
+
+  // q' = q + dt / 2 * q (0, w)
+  float h  = dt / 2;
+  float q0 = q[0], q1 = q[1], q2 = q[2], q3 = q[3];
+  q[0] += h * (-q1 * w[0] - q2 * w[1] - q3 * w[2]);
+  q[1] += h * (q0 * w[0] + q2 * w[2] - q3 * w[1]);
+  q[2] += h * (q0 * w[1] + q3 * w[0] - q1 * w[2]);
+  q[3] += h * (q0 * w[2] + q1 * w[1] - q2 * w[0]);
+  float len = sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+  for (int i = 0; i < 4; i++) q[i] /= len;
+}
+
+// Notifies the subscribed client of the orientation, if it turned noticeably
+// since the last update, and there are buffers to spare.
+static void orient_send(void) {
+  if (!orient_notify_enabled || conn_handle == BLE_HS_CONN_HANDLE_NONE) return;
+  // Not known before the first accelerometer sample
+  if (orient[0] * orient[0] + orient[1] * orient[1] + orient[2] * orient[2] + orient[3] * orient[3] < 0.5f) return;
+  if (++orient_ticks < ORIENT_PERIOD_TICKS && !orient_force) return;
+  // Two unit quaternions are an angle t apart when |q1 . q2| = cos(t / 2)
+  float d = fabsf(orient[0] * orient_sent[0] + orient[1] * orient_sent[1] + orient[2] * orient_sent[2] +
+                  orient[3] * orient_sent[3]);
+  if (!orient_force && d > cosf(ORIENT_MIN_DEG / 2 * 1000 * MDEG_TO_RAD)) return;
+  if (ble_hs_hci_avail_pkts <= ORIENT_MIN_FREE_PKTS) return;
+
+  uint8_t value[8];
+  orient_pack(value);
+  struct os_mbuf* om = ble_hs_mbuf_from_flat(value, sizeof(value));
+  // On failure, the next tick tries again.
+  if (om && ble_gatts_notify_custom(conn_handle, orient_handle, om) == 0) {
+    memcpy(orient_sent, orient, sizeof(orient_sent));
+    orient_ticks = 0;
+    orient_force = false;
+  }
 }
 
 // Finds the pointer's axes in board coordinates: `across`, horizontal and at
@@ -914,6 +1066,8 @@ static void tick(struct ble_npl_event* ev __attribute__((unused))) {
     g[i]       -= (int)gyro_bias[i];
   }
   track_gravity(g, a, dt, pressed);
+  orient_update(g, a, dt);
+  orient_send();
 
   // The rotation is shown on the screen whenever the offset is known, and
   // moves the pointer while the pointer button is pressed.
@@ -1027,6 +1181,7 @@ static int gap_event(struct ble_gap_event* event, void* arg __attribute__((unuse
       conn_handle    = BLE_HS_CONN_HANDLE_NONE;
       notify_enabled = false;
       keyboard_notify_enabled = false;
+      orient_notify_enabled   = false;
       sent_buttons   = 0;
       sent_keys      = 0;
       if (stale_bond) {
@@ -1077,6 +1232,11 @@ static int gap_event(struct ble_gap_event* event, void* arg __attribute__((unuse
         keyboard_notify_enabled = event->subscribe.cur_notify;
         printf("[mouse] host %s keyboard input reports\n",
                keyboard_notify_enabled ? "subscribed to" : "unsubscribed from");
+      } else if (event->subscribe.attr_handle == orient_handle) {
+        orient_notify_enabled = event->subscribe.cur_notify;
+        orient_force          = orient_notify_enabled;
+        printf("[mouse] client %s the orientation\n",
+               orient_notify_enabled ? "subscribed to" : "unsubscribed from");
       }
       break;
 
