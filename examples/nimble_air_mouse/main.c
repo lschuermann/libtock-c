@@ -1,7 +1,19 @@
 // BLE HID "air mouse": moves the pointer of a paired host with the board's
-// gyroscope while the BOOT (side) button is held. The up button is the left
-// mouse button, the left button the right mouse button. The right button
-// types a space, the down button a backspace.
+// gyroscope while the BOOT (side) button is held, in every mode.
+//
+// The down button opens a menu to pick the mode, which sets what the left, up
+// and right buttons do, to remove all bonds ("Unpair all", which asks to press
+// right again to confirm), or to return the screen to the board's menu. In the
+// menu, up and down move the selection, right picks it, and left closes the
+// menu. The modes are:
+//
+// - Mouse: up is the left mouse button, left the right mouse button. While the
+//   right button is held, tilting the board up raises the host's volume, and
+//   tilting it down lowers it, by one step per VOLUME_STEP_DEG.
+// - Presenter: left is the left arrow key, up and right are the right arrow
+//   key, to go back and forth between slides.
+//
+// A button that is held as the menu closes does nothing until it is released.
 //
 // The device is always connectable and accepts any pairing request (Just
 // Works, no I/O). It leaves starting the pairing to the host: a pairing that
@@ -12,22 +24,24 @@
 // as the kernel's flash was rewritten) reconnects whenever the device
 // advertises, and disconnects as the device does not have its keys. After such
 // a connection, the device pauses advertising for STALE_BOND_PAUSE_MS, and
-// asks for the pairing to be removed on the host. It exposes a single HID-over-GATT service with a relative
-// mouse report and a keyboard report. Every TICK_MS it reads the buttons, the gyroscope and the
-// accelerometer. While the pointer button is pressed, it sends the rotation
-// since the last tick as pointer motion. Changes of the mouse buttons are sent
-// right away, as are changes of the keys.
+// asks for the pairing to be removed on the host. It exposes a single
+// HID-over-GATT service with a relative mouse report, a keyboard report, and a
+// consumer control report (volume up and down). Every TICK_MS it reads the
+// buttons, the gyroscope and the accelerometer. While the pointer button is
+// pressed, it sends the rotation since the last tick as pointer motion.
+// Changes of the mouse buttons are sent right away, as are changes of the
+// keys.
 //
 // The screen shows the state of the link, the calibration, the buttons, and
 // the rotation, below the menu's status bar. It is only drawn while this
 // process is focused.
 //
-// While the pointer button is released, the gyroscope's zero-rate offset is measured
+// While neither the pointer nor the volume is moved, the gyroscope's zero-rate offset is measured
 // continuously from short windows of samples: whenever the board rests, and
 // otherwise from the average of the quiet windows of the last few seconds. No motion is
 // sent until the first such window, so moving the board at boot does not skew
-// the offset. While the pointer button is held, the offset is left alone, so the
-// pointer only ever follows the board.
+// the offset. While the pointer or volume button is held, the offset is left
+// alone, so the pointer and the volume only ever follow the board.
 //
 // The rotation is split along gravity: rotation around the vertical moves the
 // pointer left/right, rotation around the horizontal axis across the pointing
@@ -67,6 +81,10 @@
 #include "services/gatt/ble_svc_gatt.h"
 
 void ble_store_config_init(void);
+// The bond store's CCCD table (ble_store_config_priv.h), read only for the
+// debug output.
+extern struct ble_store_value_cccd ble_store_config_cccds[];
+extern int ble_store_config_num_cccds;
 
 // Packets the controller can still accept, from NimBLE's host flow control.
 // Not in a public header; read only for the debug output.
@@ -81,33 +99,67 @@ extern uint32_t tock_hci_acl_completed;
 #define STALE_BOND_PAUSE_MS 30000
 #define APPEARANCE_MOUSE 0x03C2
 
-// Buttons of the board: the side (BOOT) button enables the pointer, up and
-// left are the left and right mouse buttons, right and down type a space and
-// a backspace.
-#define BUTTON_RIGHT_CLICK 0
-#define BUTTON_LEFT_CLICK  1
-#define BUTTON_BACKSPACE   2
-#define BUTTON_SPACE       3
-#define BUTTON_POINTER     4
+// Buttons of the board, as numbered by the button driver. The side (BOOT)
+// button enables the pointer, down opens the mode menu, and the mode sets what
+// left, up and right do.
+enum {
+  BUTTON_LEFT,
+  BUTTON_UP,
+  BUTTON_DOWN,
+  BUTTON_RIGHT,
+  BUTTON_SIDE,
+  BUTTON_COUNT,
+};
+#define BIT(button) (1u << (button))
+
+// Modes: what the left, up and right buttons do.
+enum {
+  MODE_MOUSE,
+  MODE_PRESENTER,
+  MODE_COUNT,
+};
+static const char* const mode_names[MODE_COUNT] = {"Mouse", "Presenter"};
+// Entries of the mode menu: the modes, removing all bonds, then leaving the
+// app (only with a focus manager to return to).
+#define MENU_UNPAIR MODE_COUNT
+#define MENU_EXIT   (MODE_COUNT + 1)
+
 // Mouse button bits of the mouse input report.
 #define REPORT_LEFT  0x01
 #define REPORT_RIGHT 0x02
 // Bits of the pressed keys.
-#define KEY_SPACE     0x01
-#define KEY_BACKSPACE 0x02
+#define KEY_LEFT_ARROW  0x01
+#define KEY_RIGHT_ARROW 0x02
 // HID keyboard usages.
-#define HID_KEY_SPACE     0x2C
-#define HID_KEY_BACKSPACE 0x2A
+#define HID_KEY_RIGHT_ARROW 0x4F
+#define HID_KEY_LEFT_ARROW  0x50
+// Bits of the consumer control report.
+#define CONSUMER_VOLUME_UP   0x01
+#define CONSUMER_VOLUME_DOWN 0x02
 // Report IDs of the report map.
 #define REPORT_ID_MOUSE    1
 #define REPORT_ID_KEYBOARD 2
+#define REPORT_ID_CONSUMER 3
+
+// Tilting the board up or down by this many degrees while the volume button
+// is held raises or lowers the volume by one step. Each step is a press and a
+// release of the volume key, on two ticks.
+#define VOLUME_STEP_DEG 6.0f
+// Tilt slower than this (degrees per second) is left out, as what remains of
+// the gyroscope's offset error.
+#define VOLUME_DEADZONE_DPS 1.0f
+// Steps not yet sent are capped at this many, so a fast swing does not keep
+// changing the volume long after the board stopped.
+#define VOLUME_MAX_PENDING 8
 
 // The kernel's focus manager control driver. Its upcall reports whether this
 // process gained (1) or lost (2) the focus, i.e., the screen.
 #define FOCUS_CONTROL_DRIVER_NUM 0xC0001
 #define FOCUS_EVENT_FOCUSED      1
-// Command of the focus manager control driver to show the menu's status bar.
+// Commands of the focus manager control driver: show the menu's status bar,
+// and return the screen to the menu.
 #define FOCUS_CONTROL_SET_BAR    3
+#define FOCUS_CONTROL_UNFOCUS    7
 
 // The screen is redrawn at most this often, in ms.
 #define GUI_PERIOD_MS 100
@@ -213,8 +265,9 @@ static const ble_uuid128_t orient_chr_uuid = BLE_UUID128_INIT(
 #define ORIENT_TRUST_MG 150
 
 // Report map: a mouse with three buttons (left, right, and middle, which is
-// always released) and relative 8-bit X and Y, and a keyboard with modifier
-// keys (always released) and up to 6 pressed keys.
+// always released) and relative 8-bit X and Y, a keyboard with modifier keys
+// (always released) and up to 6 pressed keys, and a consumer control with the
+// volume up and down keys.
 static const uint8_t report_map[] = {
   0x05, 0x01, // Usage Page (Generic Desktop)
   0x09, 0x02, // Usage (Mouse)
@@ -267,13 +320,31 @@ static const uint8_t report_map[] = {
   0x29, 0x65, //   Usage Maximum (101)
   0x81, 0x00, //   Input (Data, Array): keys
   0xC0,       // End Collection
+
+  0x05, 0x0C, // Usage Page (Consumer)
+  0x09, 0x01, // Usage (Consumer Control)
+  0xA1, 0x01, // Collection (Application)
+  0x85, REPORT_ID_CONSUMER, // Report ID
+  0x15, 0x00, //   Logical Minimum (0)
+  0x25, 0x01, //   Logical Maximum (1)
+  0x09, 0xE9, //   Usage (Volume Increment)
+  0x09, 0xEA, //   Usage (Volume Decrement)
+  0x75, 0x01, //   Report Size (1)
+  0x95, 0x02, //   Report Count (2)
+  0x81, 0x02, //   Input (Data, Variable, Absolute)
+  0x75, 0x06, //   Report Size (6)
+  0x95, 0x01, //   Report Count (1)
+  0x81, 0x03, //   Input (Constant): padding
+  0xC0,       // End Collection
 };
 
 // bcdHID 1.11, country code 0, flags: normally connectable.
 static const uint8_t hid_info[] = {0x11, 0x01, 0x00, 0x02};
-// Report ID and report type 1 (input) of the mouse and keyboard reports.
+// Report ID and report type 1 (input) of the mouse, keyboard and consumer
+// control reports.
 static const uint8_t report_reference[]          = {REPORT_ID_MOUSE, 0x01};
 static const uint8_t keyboard_report_reference[] = {REPORT_ID_KEYBOARD, 0x01};
+static const uint8_t consumer_report_reference[] = {REPORT_ID_CONSUMER, 0x01};
 
 static uint8_t own_addr_type;
 static uint16_t input_report_handle;
@@ -288,6 +359,8 @@ static bool stale_bond;
 static bool adv_paused;
 static struct ble_npl_callout adv_callout;
 static bool keyboard_notify_enabled;
+static uint16_t consumer_report_handle;
+static bool consumer_notify_enabled;
 static uint16_t orient_handle;
 static bool orient_notify_enabled;
 
@@ -325,10 +398,30 @@ static bool orient_force;
 // Fractions of a pointer count not yet sent.
 static float acc_x, acc_y;
 static bool was_pressed;
+// Whether the pointer or the volume followed the board on the last tick.
+static bool was_moving;
 // Mouse buttons in the last report sent.
 static uint8_t sent_buttons;
 // Keys (KEY_*) in the last keyboard report sent.
 static uint8_t sent_keys;
+// Consumer keys (CONSUMER_*) in the last consumer control report sent.
+static uint8_t sent_consumer;
+// Tilt (degrees, up positive) towards the next volume step, and the steps
+// (up positive) not yet sent.
+static float volume_angle;
+static int volume_pending;
+
+// The current mode (MODE_*), and the mode menu: whether it is open, and its
+// selected entry.
+static int mode = MODE_MOUSE;
+static bool menu_open;
+static int menu_sel;
+// "Unpair all" was picked once and asks for confirmation.
+static bool menu_confirm;
+// Buttons (BIT(BUTTON_*)) pressed on the last tick, to act on new presses, and
+// those that do nothing until released, as they were held as the menu closed.
+static uint32_t held_buttons;
+static uint32_t ignored_buttons;
 static struct ble_npl_callout tick_callout;
 
 // The screen, if there is one.
@@ -343,6 +436,7 @@ static uint32_t gui_drawn_at;
 // rates (mdps) of the last tick.
 static uint8_t gui_buttons;
 static uint8_t gui_keys;
+static bool gui_volume;
 static int gui_yaw, gui_pitch;
 
 // Debug statistics, printed and reset once per second while pressed.
@@ -394,6 +488,11 @@ static const struct hid_attr attr_keyboard_report = {"keyboard input report", id
   sizeof(idle_keyboard_report)};
 static const struct hid_attr attr_keyboard_ref = {"keyboard report reference",
   keyboard_report_reference, sizeof(keyboard_report_reference)};
+static const uint8_t idle_consumer_report[1] = {0};
+static const struct hid_attr attr_consumer_report = {"consumer input report", idle_consumer_report,
+  sizeof(idle_consumer_report)};
+static const struct hid_attr attr_consumer_ref = {"consumer report reference",
+  consumer_report_reference, sizeof(consumer_report_reference)};
 
 static int hid_access(uint16_t conn __attribute__((unused)),
                       uint16_t attr_handle __attribute__((unused)),
@@ -489,6 +588,22 @@ static const struct ble_gatt_svc_def services[] = {
             .att_flags = BLE_ATT_F_READ | BLE_ATT_F_READ_ENC,
             .access_cb = hid_access,
             .arg       = (void*)&attr_keyboard_ref,
+          },
+          { 0 },
+        },
+      },
+      {
+        .uuid        = BLE_UUID16_DECLARE(0x2A4D), // Report
+        .access_cb   = hid_access,
+        .arg         = (void*)&attr_consumer_report,
+        .val_handle  = &consumer_report_handle,
+        .flags       = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC | BLE_GATT_CHR_F_NOTIFY,
+        .descriptors = (struct ble_gatt_dsc_def[]) {
+          {
+            .uuid      = BLE_UUID16_DECLARE(0x2908), // Report Reference
+            .att_flags = BLE_ATT_F_READ | BLE_ATT_F_READ_ENC,
+            .access_cb = hid_access,
+            .arg       = (void*)&attr_consumer_ref,
           },
           { 0 },
         },
@@ -872,8 +987,8 @@ static void send_keys(uint8_t keys) {
   // Modifiers, reserved, and up to 6 keys.
   uint8_t report[8] = {0};
   int n = 2;
-  if (keys & KEY_SPACE) report[n++] = HID_KEY_SPACE;
-  if (keys & KEY_BACKSPACE) report[n++] = HID_KEY_BACKSPACE;
+  if (keys & KEY_LEFT_ARROW) report[n++] = HID_KEY_LEFT_ARROW;
+  if (keys & KEY_RIGHT_ARROW) report[n++] = HID_KEY_RIGHT_ARROW;
 
   struct os_mbuf* om = ble_hs_mbuf_from_flat(report, sizeof(report));
   // On failure, the keys are sent again on the next tick.
@@ -882,26 +997,137 @@ static void send_keys(uint8_t keys) {
   }
 }
 
+// Sends a consumer control report of the volume keys, if the host
+// subscribed. Each pending volume step is a press on one tick and a release on
+// the next, so the host sees a single step and never repeats the key.
+static void send_consumer(void) {
+  if (!consumer_notify_enabled) return;
+  uint8_t report = 0;
+  if (sent_consumer == 0 && volume_pending != 0) {
+    report = volume_pending > 0 ? CONSUMER_VOLUME_UP : CONSUMER_VOLUME_DOWN;
+  }
+  if (report == sent_consumer) return;
+
+  struct os_mbuf* om = ble_hs_mbuf_from_flat(&report, sizeof(report));
+  // On failure, the report is sent again on the next tick.
+  if (om && ble_gatts_notify_custom(conn_handle, consumer_report_handle, om) == 0) {
+    sent_consumer = report;
+    if (report & CONSUMER_VOLUME_UP) volume_pending--;
+    if (report & CONSUMER_VOLUME_DOWN) volume_pending++;
+  }
+}
+
+// Adds the pitch rate (mdps, positive tilting the board down) over `dt`
+// seconds to the tilt towards the next volume step, and turns whole steps of
+// VOLUME_STEP_DEG into pending volume steps.
+static void add_volume(float pitch, float dt) {
+  float dps = pitch / 1000;
+  if (fabsf(dps) <= VOLUME_DEADZONE_DPS) return;
+  volume_angle -= dps * dt;
+  while (volume_angle >= VOLUME_STEP_DEG) {
+    volume_angle -= VOLUME_STEP_DEG;
+    if (volume_pending < VOLUME_MAX_PENDING) volume_pending++;
+  }
+  while (volume_angle <= -VOLUME_STEP_DEG) {
+    volume_angle += VOLUME_STEP_DEG;
+    if (volume_pending > -VOLUME_MAX_PENDING) volume_pending--;
+  }
+}
+
+// Whether there is a focus manager, i.e., a menu to return the screen to.
+static bool focus_manager;
+
+static int menu_entries(void) {
+  return MENU_UNPAIR + 1 + (focus_manager ? 1 : 0);
+}
+
+// Removes all bonds: disconnects bonded hosts, and clears the bond store
+// (keys and subscriptions), in RAM and in flash. Hosts keep their side of the
+// pairing until it is removed there.
+static void unpair_all(void) {
+  ble_addr_t peers[MYNEWT_VAL(BLE_STORE_MAX_BONDS)];
+  int n  = 0;
+  int rc = ble_store_util_bonded_peers(peers, &n, MYNEWT_VAL(BLE_STORE_MAX_BONDS));
+  if (rc != 0) n = 0;
+  for (int i = 0; i < n; i++) {
+    // Also terminates a connection to the peer and drops it from the
+    // controller's resolving list.
+    rc = ble_gap_unpair(&peers[i]);
+    if (rc != 0) printf("[mouse] unpair failed: %d\n", rc);
+  }
+  // Anything left over, e.g. subscriptions of hosts without a bond.
+  rc = ble_store_clear();
+  if (rc != 0) printf("[mouse] clearing the bond store failed: %d\n", rc);
+  printf("[mouse] removed %d bond(s); remove the pairing on the hosts too\n", n);
+}
+
+static void menu_close(void) {
+  menu_open    = false;
+  menu_confirm = false;
+  gui_dirty = true;
+  // The button that closed the menu must not act in the mode.
+  ignored_buttons = held_buttons & ~BIT(BUTTON_SIDE);
+}
+
+// Acts on the buttons newly pressed (BIT(BUTTON_*)) while the mode menu is
+// open.
+static void menu_press(uint32_t presses) {
+  // Called on every tick; only new presses act.
+  if (presses == 0) return;
+  int n = menu_entries();
+  gui_dirty = true;
+  if (menu_confirm) {
+    // Right confirms; any other button cancels and stays in the menu.
+    menu_confirm = false;
+    if (presses & BIT(BUTTON_RIGHT)) {
+      menu_close();
+      unpair_all();
+    }
+    return;
+  }
+  if (presses & BIT(BUTTON_UP)) menu_sel = (menu_sel + n - 1) % n;
+  if (presses & BIT(BUTTON_DOWN)) menu_sel = (menu_sel + 1) % n;
+  if (presses & BIT(BUTTON_LEFT)) {
+    menu_close();
+  } else if (presses & BIT(BUTTON_RIGHT)) {
+    if (menu_sel == MENU_UNPAIR) {
+      menu_confirm = true;
+      return;
+    }
+    menu_close();
+    if (menu_sel == MENU_EXIT) {
+      syscall_return_t ret = command(FOCUS_CONTROL_DRIVER_NUM, FOCUS_CONTROL_UNFOCUS, 0, 0);
+      if (ret.type != TOCK_SYSCALL_SUCCESS) printf("[mouse] could not return to the menu\n");
+    } else if (menu_sel != mode) {
+      mode = menu_sel;
+      printf("[mouse] mode: %s\n", mode_names[mode]);
+    }
+  }
+}
+
 // Upcall of the focus manager: this process gained or lost the screen.
 static void focus_upcall(int event, __attribute__((unused)) int unused1,
                          __attribute__((unused)) int unused2, __attribute__((unused)) void* opaque) {
   focused = event == FOCUS_EVENT_FOCUSED;
-  if (focused) gui_dirty = true;
+  // The mode menu is closed when the board's menu takes the screen.
+  if (!focused) menu_open = false;
+  gui_dirty = true;
 }
 
 static void gui_init(void) {
+  // With a focus manager, the screen is only shown once the menu focuses
+  // this process. The GUI leaves room for the menu's status bar.
+  focus_manager = driver_exists(FOCUS_CONTROL_DRIVER_NUM);
+  if (focus_manager) {
+    focused = false;
+    subscribe(FOCUS_CONTROL_DRIVER_NUM, 0, focus_upcall, NULL);
+  }
   gui_available = u8g2_tock_init(&u8g2) == 0;
   if (!gui_available) {
     printf("[mouse] no screen\n");
     return;
   }
-  // With a focus manager, the screen is only shown once the menu focuses
-  // this process. The GUI leaves room for the menu's status bar.
-  if (driver_exists(FOCUS_CONTROL_DRIVER_NUM)) {
-    focused = false;
-    subscribe(FOCUS_CONTROL_DRIVER_NUM, 0, focus_upcall, NULL);
-    command(FOCUS_CONTROL_DRIVER_NUM, FOCUS_CONTROL_SET_BAR, 1, 0);
-  }
+  if (focus_manager) command(FOCUS_CONTROL_DRIVER_NUM, FOCUS_CONTROL_SET_BAR, 1, 0);
 }
 
 // Draws a mouse button or key: `label` in a box, filled while pressed.
@@ -948,6 +1174,59 @@ static void gui_draw_rotation(int x, int y, int size) {
   }
 }
 
+// Draws the mode menu: the modes, the current one marked, removing the bonds,
+// and leaving the app, with the selected entry inverted.
+static void gui_draw_menu(int top) {
+  // Four 10-row entries fit below the status bar and the header.
+  const int row = 10;
+  int width     = u8g2_GetDisplayWidth(&u8g2);
+  char line[20];
+
+  if (menu_confirm) {
+    // Full-screen prompt: right removes the bonds, any other button cancels.
+    u8g2_DrawStr(&u8g2, 0, top + 9, "Unpair all hosts?");
+    u8g2_DrawHLine(&u8g2, 0, top + 11, width);
+    u8g2_DrawStr(&u8g2, 0, top + 24, "Removes every bond.");
+    u8g2_DrawStr(&u8g2, 0, top + 34, "Remove the device on");
+    u8g2_DrawStr(&u8g2, 0, top + 44, "the hosts too.");
+    u8g2_DrawStr(&u8g2, 0, top + 55, "<no");
+    u8g2_DrawStr(&u8g2, width - u8g2_GetStrWidth(&u8g2, ">yes"), top + 55, ">yes");
+    return;
+  }
+
+  u8g2_DrawStr(&u8g2, 0, top + 9, "Mode");
+  u8g2_DrawStr(&u8g2, width - u8g2_GetStrWidth(&u8g2, "<back >ok"), top + 9, "<back >ok");
+  u8g2_DrawHLine(&u8g2, 0, top + 11, width);
+  for (int i = 0; i < menu_entries(); i++) {
+    int y = top + 13 + i * row;
+    if (i == MENU_EXIT) {
+      snprintf(line, sizeof(line), "  Exit to menu");
+    } else if (i == MENU_UNPAIR) {
+      snprintf(line, sizeof(line), "  Unpair all");
+    } else {
+      snprintf(line, sizeof(line), "%c %s", i == mode ? '*' : ' ', mode_names[i]);
+    }
+    if (i == menu_sel) {
+      u8g2_DrawBox(&u8g2, 0, y, width, row);
+      u8g2_SetDrawColor(&u8g2, 0);
+    }
+    u8g2_DrawStr(&u8g2, 2, y + row - 2, line);
+    u8g2_SetDrawColor(&u8g2, 1);
+  }
+}
+
+// Draws `label` inverted in a bar at `y`, or `idle` plainly.
+static void gui_draw_status(int y, const char* label, bool active, const char* idle) {
+  if (active) {
+    u8g2_DrawBox(&u8g2, 0, y, 70, 12);
+    u8g2_SetDrawColor(&u8g2, 0);
+    u8g2_DrawStr(&u8g2, 2, y + 9, label);
+    u8g2_SetDrawColor(&u8g2, 1);
+  } else {
+    u8g2_DrawStr(&u8g2, 2, y + 9, idle);
+  }
+}
+
 static void gui_draw(void) {
   char line[16];
   u8g2_ClearBuffer(&u8g2);
@@ -955,26 +1234,34 @@ static void gui_draw(void) {
 
   // The menu's status bar covers the top GUI_BAR_ROWS rows.
   int top = GUI_BAR_ROWS;
+  if (menu_open) {
+    gui_draw_menu(top);
+    u8g2_SendBuffer(&u8g2);
+    return;
+  }
+
   const char* link = adv_paused ? "stale"
                      : conn_handle == BLE_HS_CONN_HANDLE_NONE ? "adv"
                      : notify_enabled ? "ready" : "conn";
   snprintf(line, sizeof(line), "BLE: %s", link);
   u8g2_DrawStr(&u8g2, 0, top + 10, line);
-  u8g2_DrawStr(&u8g2, 0, top + 21, calibrated ? "Gyro: ok" : "Gyro: calib");
+  // Until the gyroscope is calibrated, the rotation shows a question mark.
+  u8g2_DrawStr(&u8g2, 0, top + 21, mode_names[mode]);
 
   if (was_pressed) {
-    u8g2_DrawBox(&u8g2, 0, top + 24, 70, 12);
-    u8g2_SetDrawColor(&u8g2, 0);
-    u8g2_DrawStr(&u8g2, 2, top + 33, "POINTER ON");
-    u8g2_SetDrawColor(&u8g2, 1);
+    gui_draw_status(top + 24, "POINTER ON", true, NULL);
   } else {
-    u8g2_DrawStr(&u8g2, 2, top + 33, "pointer off");
+    gui_draw_status(top + 24, "VOLUME", gui_volume, "down: menu");
   }
 
-  gui_draw_button(0, top + 39, "L", gui_buttons & REPORT_LEFT);
-  gui_draw_button(18, top + 39, "R", gui_buttons & REPORT_RIGHT);
-  gui_draw_button(36, top + 39, "SP", gui_keys & KEY_SPACE);
-  gui_draw_button(54, top + 39, "BS", gui_keys & KEY_BACKSPACE);
+  if (mode == MODE_MOUSE) {
+    gui_draw_button(0, top + 39, "L", gui_buttons & REPORT_LEFT);
+    gui_draw_button(18, top + 39, "R", gui_buttons & REPORT_RIGHT);
+    gui_draw_button(36, top + 39, "V", gui_volume);
+  } else {
+    gui_draw_button(0, top + 39, "<", gui_keys & KEY_LEFT_ARROW);
+    gui_draw_button(18, top + 39, ">", gui_keys & KEY_RIGHT_ARROW);
+  }
 
   int size = u8g2_GetDisplayHeight(&u8g2) - top - 2;
   gui_draw_rotation(u8g2_GetDisplayWidth(&u8g2) - size, top + 2, size);
@@ -1006,24 +1293,57 @@ static void tick(struct ble_npl_event* ev __attribute__((unused))) {
   if (dt_ms > MAX_DT_MS) dt_ms = MAX_DT_MS;
   float dt = dt_ms / 1000.0f;
 
-  int pressed = 0, left = 0, right = 0, space = 0, backspace = 0;
-  libtock_button_read(BUTTON_POINTER, &pressed);
-  libtock_button_read(BUTTON_LEFT_CLICK, &left);
-  libtock_button_read(BUTTON_RIGHT_CLICK, &right);
-  libtock_button_read(BUTTON_SPACE, &space);
-  libtock_button_read(BUTTON_BACKSPACE, &backspace);
-  uint8_t buttons = (left ? REPORT_LEFT : 0) | (right ? REPORT_RIGHT : 0);
-  uint8_t keys    = (space ? KEY_SPACE : 0) | (backspace ? KEY_BACKSPACE : 0);
-  if (buttons != gui_buttons || keys != gui_keys) {
+  // Without the focus, all buttons read as released.
+  uint32_t held = 0;
+  for (int i = 0; i < BUTTON_COUNT; i++) {
+    int value = 0;
+    libtock_button_read(i, &value);
+    if (value) held |= BIT(i);
+  }
+  uint32_t presses = held & ~held_buttons;
+  held_buttons     = held;
+  ignored_buttons &= held;
+
+  if (menu_open) {
+    menu_press(presses);
+  } else if (presses & BIT(BUTTON_DOWN)) {
+    menu_open = true;
+    menu_sel  = mode;
+    gui_dirty = true;
+  }
+
+  // The mode's buttons, released while the menu is open.
+  int pressed     = (held & BIT(BUTTON_SIDE)) != 0;
+  uint32_t active = menu_open ? 0 : held & ~ignored_buttons;
+  uint8_t buttons = 0, keys = 0;
+  bool volume     = false;
+  if (mode == MODE_MOUSE) {
+    if (active & BIT(BUTTON_UP)) buttons |= REPORT_LEFT;
+    if (active & BIT(BUTTON_LEFT)) buttons |= REPORT_RIGHT;
+    volume = (active & BIT(BUTTON_RIGHT)) != 0;
+  } else {
+    if (active & BIT(BUTTON_LEFT)) keys |= KEY_LEFT_ARROW;
+    if (active & (BIT(BUTTON_UP) | BIT(BUTTON_RIGHT))) keys |= KEY_RIGHT_ARROW;
+  }
+  if (buttons != gui_buttons || keys != gui_keys || volume != gui_volume) {
+    if (volume != gui_volume) volume_angle = 0;
     gui_buttons = buttons;
     gui_keys    = keys;
+    gui_volume  = volume;
     gui_dirty   = true;
   }
   send_keys(keys);
+  send_consumer();
+
+  // While the board moves the pointer or the volume, the offset is left alone.
+  bool moving = pressed || volume;
+  if (moving != was_moving) {
+    was_moving = moving;
+    rest_reset();
+  }
   if (pressed != was_pressed) {
     was_pressed = pressed;
     gui_dirty   = true;
-    rest_reset();
     acc_x       = acc_y = 0;
     printf("[mouse] pointer button %s%s%s\n", pressed ? "pressed" : "released",
            pressed && !calibrated ? " (gyroscope not calibrated, waiting for the board to rest)" : "",
@@ -1060,17 +1380,18 @@ static void tick(struct ble_npl_event* ev __attribute__((unused))) {
     return;
   }
   if (g[0] == last_raw[0] && g[1] == last_raw[1] && g[2] == last_raw[2]) stat_repeats++;
-  if (!pressed) rest_update(g, a);
+  if (!moving) rest_update(g, a);
   for (int i = 0; i < 3; i++) {
     last_raw[i] = g[i];
     g[i]       -= (int)gyro_bias[i];
   }
-  track_gravity(g, a, dt, pressed);
+  track_gravity(g, a, dt, moving);
   orient_update(g, a, dt);
   orient_send();
 
-  // The rotation is shown on the screen whenever the offset is known, and
-  // moves the pointer while the pointer button is pressed.
+  // The rotation is shown on the screen whenever the offset is known. It
+  // moves the pointer while the pointer button is pressed, and the volume
+  // while the volume button is.
   float across[3], turn[3];
   bool axes   = calibrated && pointer_axes(across, turn);
   float yaw   = 0, pitch = 0;
@@ -1081,6 +1402,8 @@ static void tick(struct ble_npl_event* ev __attribute__((unused))) {
   }
   gui_yaw   = (int)yaw;
   gui_pitch = (int)pitch;
+
+  if (volume && axes) add_volume(pitch, dt);
 
   int dx = 0, dy = 0;
   if (pressed && axes) {
@@ -1139,6 +1462,18 @@ static void adv_resume(struct ble_npl_event* ev __attribute__((unused))) {
   advertise();
 }
 
+// Debug: prints the stored subscriptions (CCCDs) of bonded hosts.
+static void dump_cccds(void) {
+  printf("[mouse] %d/%d stored subscriptions\n", ble_store_config_num_cccds,
+         MYNEWT_VAL(BLE_STORE_MAX_CCCDS));
+  for (int i = 0; i < ble_store_config_num_cccds; i++) {
+    const struct ble_store_value_cccd* c = &ble_store_config_cccds[i];
+    const uint8_t* a = c->peer_addr.val;
+    printf("[mouse]   %02x:%02x:%02x:%02x:%02x:%02x handle %u flags %u\n", a[5], a[4], a[3],
+           a[2], a[1], a[0], c->chr_val_handle, c->flags);
+  }
+}
+
 static void print_conn(const char* what, uint16_t handle) {
   struct ble_gap_conn_desc desc;
   if (ble_gap_conn_find(handle, &desc) != 0) return;
@@ -1184,6 +1519,9 @@ static int gap_event(struct ble_gap_event* event, void* arg __attribute__((unuse
       orient_notify_enabled   = false;
       sent_buttons   = 0;
       sent_keys      = 0;
+      consumer_notify_enabled = false;
+      sent_consumer  = 0;
+      volume_pending = 0;
       if (stale_bond) {
         // The host would reconnect at once, and fail again.
         stale_bond = false;
@@ -1232,12 +1570,18 @@ static int gap_event(struct ble_gap_event* event, void* arg __attribute__((unuse
         keyboard_notify_enabled = event->subscribe.cur_notify;
         printf("[mouse] host %s keyboard input reports\n",
                keyboard_notify_enabled ? "subscribed to" : "unsubscribed from");
+      } else if (event->subscribe.attr_handle == consumer_report_handle) {
+        consumer_notify_enabled = event->subscribe.cur_notify;
+        printf("[mouse] host %s consumer control reports\n",
+               consumer_notify_enabled ? "subscribed to" : "unsubscribed from");
       } else if (event->subscribe.attr_handle == orient_handle) {
         orient_notify_enabled = event->subscribe.cur_notify;
         orient_force          = orient_notify_enabled;
         printf("[mouse] client %s the orientation\n",
                orient_notify_enabled ? "subscribed to" : "unsubscribed from");
       }
+      // Logged before NimBLE updates the stored subscriptions.
+      dump_cccds();
       break;
 
     case BLE_GAP_EVENT_MTU:
@@ -1311,8 +1655,9 @@ static void on_reset(int reason) {
 }
 
 int main(void) {
-  printf("\n[mouse] BLE HID air mouse: hold BOOT and move the board; up and left "
-         "are the left and right mouse buttons, right and down type space and backspace\n");
+  printf("\n[mouse] BLE HID air mouse: hold BOOT and move the board; down opens the mode menu. "
+         "Mouse mode: up and left are the left and right mouse buttons, hold right and tilt "
+         "for volume. Presenter mode: left and up/right are the arrow keys\n");
 
   if (!libtocksync_ninedof_exists()) {
     printf("[mouse] no ninedof driver\n");
@@ -1341,6 +1686,7 @@ int main(void) {
   ble_store_config_init();
   store_read = ble_hs_cfg.store_read_cb;
   if (store_read != NULL) ble_hs_cfg.store_read_cb = store_read_check;
+  dump_cccds();
 
   int rc = ble_gatts_count_cfg(services);
   if (rc != 0) {
