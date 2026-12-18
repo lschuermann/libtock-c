@@ -79,9 +79,19 @@ QEMU_RV64_VIRT_TOCK_TARGETS := rv64imac|rv64imac.0x80100080.0x80300000|0x8010008
                                rv64imac|rv64imac.0x80180080.0x80380000|0x80180080|0x80380000
 
 # Specific addresses useful for the ESP32-C3.
-ESP32_C3_TOCK_TARGETS := rv32imc|rv32imc.0x42100080.0x3FCA0000|0x42100080|0x3FCA0000\
-                         rv32imc|rv32imc.0x42140080.0x3FCB0000|0x42140080|0x3FCB0000\
-                         rv32imc|rv32imc.0x42180080.0x3FCC0000|0x42180080|0x3FCC0000
+#
+# The kernel loads apps in flash order and places their RAM in increasing
+# order, so the RAM addresses increase with the flash addresses. Tockloader
+# picks the slots by flash address only: an app must fit into the RAM up to the
+# next slot's. The first three slots have 64 KiB of RAM each, the others
+# 16 KiB, for small apps installed after the larger ones.
+ESP32_C3_TOCK_TARGETS := rv32imc|rv32imc.0x42100080.0x3FC90000|0x42100080|0x3FC90000\
+                         rv32imc|rv32imc.0x42140080.0x3FCA0000|0x42140080|0x3FCA0000\
+                         rv32imc|rv32imc.0x42180080.0x3FCB0000|0x42180080|0x3FCB0000\
+                         rv32imc|rv32imc.0x421C0080.0x3FCC0000|0x421C0080|0x3FCC0000\
+                         rv32imc|rv32imc.0x421E0080.0x3FCC4000|0x421E0080|0x3FCC4000\
+                         rv32imc|rv32imc.0x42200080.0x3FCC8000|0x42200080|0x3FCC8000\
+                         rv32imc|rv32imc.0x42220080.0x3FCCC000|0x42220080|0x3FCCC000
 
 VEER_EL2_TOCK_TARGETS := rv32imc|rv32imc.0x20300080.0x20602000|0x20300080|0x20602000
 
